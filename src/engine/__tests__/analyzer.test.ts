@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createDemoReplays } from '../../data/demoReplays';
+import { createDemoReplays } from './fixtures/sampleReplays';
 import { analyzeReplay } from '../analyzer';
 import { aggregateCharacterHabits } from '../habitAggregator';
 import { decodeSharedMatch, encodeSharedMatch } from '../shareCodec';

@@ -102,7 +102,7 @@ SF6Replay/
 │   └── sf6-auto-scanner.mjs
 ├── src/
 │   ├── components/             # UI 组件（播放台、帧画板、教练面板、自动导入等）
-│   ├── data/                   # 角色表、背景映射、内置示范回放
+│   ├── data/                   # 角色表、背景映射
 │   ├── engine/                 # 失误分析、习惯聚合、视频配对、同步与分享编解码
 │   ├── storage/                # IndexedDB 与目录监听/本机 API 封装
 │   └── types/                  # TypeScript 类型定义

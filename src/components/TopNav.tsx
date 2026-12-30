@@ -1,5 +1,5 @@
 import { useRef } from 'react';
-import { FolderSearch, RotateCcw, Upload } from 'lucide-react';
+import { FolderSearch, Upload } from 'lucide-react';
 import type { WatcherState } from '../storage/folderWatcher';
 
 export type NavTab = 'overview' | 'habits' | 'library';
@@ -13,9 +13,7 @@ interface TopNavProps {
   watcherState: WatcherState;
   onOpenAutoImport: () => void;
   onUploadFiles: (files: FileList) => void;
-  onResetDemos: () => void;
   lastToast?: string | null;
-  replayCount: number;
   isSharedMode: boolean;
 }
 
@@ -34,9 +32,7 @@ export function TopNav({
   watcherState,
   onOpenAutoImport,
   onUploadFiles,
-  onResetDemos,
   lastToast,
-  replayCount,
   isSharedMode,
 }: TopNavProps) {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -81,14 +77,7 @@ export function TopNav({
                   active ? 'text-white' : 'text-[#A8B3CF] hover:text-white'
                 }`}
               >
-                <span>
-                  {item.label}
-                  {item.id === 'library' && (
-                    <span className="telemetry-mono ml-1 text-[11px] opacity-75">
-                      ({replayCount})
-                    </span>
-                  )}
-                </span>
+                <span>{item.label}</span>
                 {active && (
                   <span className="absolute right-0 bottom-0 left-0 h-[3px] bg-[#E03A3E]" />
                 )}
@@ -134,16 +123,6 @@ export function TopNav({
           >
             <Upload className="h-3 w-3" />
             <span className="hidden md:inline">导入</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onResetDemos}
-            title="重载示范数据"
-            className="flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#A8B3CF] hover:text-white"
-          >
-            <RotateCcw className="h-3 w-3" />
-            <span className="hidden xl:inline">示范</span>
           </button>
         </div>
       </div>

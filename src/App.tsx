@@ -4,13 +4,11 @@ import {
   getCharacterEntranceBg,
   getWinnerCharacterId,
 } from './data/characterBackgrounds';
-import { createDemoReplays } from './data/demoReplays';
 import { analyzeReplay } from './engine/analyzer';
 import { aggregateCharacterHabits } from './engine/habitAggregator';
 import type { VideoCandidate } from './engine/mediaMatcher';
 import { decodeSharedMatch, sharedMatchToReplayAndAnalysis } from './engine/shareCodec';
 import {
-  clearAllReplays,
   deleteReplay,
   getAllReplays,
   saveReplay,
@@ -94,32 +92,24 @@ export default function App() {
     [showToast]
   );
 
-  // Load initial replays from IndexedDB (seed demos on first visit)
+  // Load initial replays from IndexedDB (clean out any legacy demo records)
   useEffect(() => {
     let active = true;
     (async () => {
-      let existing = await getAllReplays();
-      const demos = createDemoReplays();
-      if (existing.length === 0) {
-        await saveReplays(demos);
-        existing = demos;
-      } else {
-        // Keep demo replays up to date with latest terminology while preserving user replays
-        const hasDemo = existing.some((r) => r.source === 'demo' || r.matchId.startsWith('demo-'));
-        if (hasDemo) {
-          const userReplays = existing.filter(
-            (r) => r.source !== 'demo' && !r.matchId.startsWith('demo-')
-          );
-          await saveReplays(demos);
-          existing = [...userReplays, ...demos].sort((a, b) =>
-            b.playedAt > a.playedAt ? 1 : -1
-          );
-        }
+      const existing = await getAllReplays();
+      const legacyDemos = existing.filter(
+        (r) => r.source === 'demo' || r.matchId.startsWith('demo-')
+      );
+      if (legacyDemos.length > 0) {
+        await Promise.all(legacyDemos.map((r) => deleteReplay(r.matchId)));
       }
+      const userReplays = existing
+        .filter((r) => r.source !== 'demo' && !r.matchId.startsWith('demo-'))
+        .sort((a, b) => (b.playedAt > a.playedAt ? 1 : -1));
       if (!active) return;
-      knownIdsRef.current = new Set(existing.map((r) => r.matchId));
-      setReplays(existing);
-      setSelectedMatchId(existing[0]?.matchId ?? null);
+      knownIdsRef.current = new Set(userReplays.map((r) => r.matchId));
+      setReplays(userReplays);
+      setSelectedMatchId(userReplays[0]?.matchId ?? null);
       setLoaded(true);
 
       if (window.location.hash.startsWith('#share=')) {
@@ -328,21 +318,6 @@ export default function App() {
     }
   };
 
-  const handleResetDemos = async () => {
-    await clearAllReplays();
-    const demos = createDemoReplays();
-    await saveReplays(demos);
-    setPerspectiveOverrides({});
-    setSharedView(null);
-    if (window.location.hash) {
-      window.history.replaceState(null, '', window.location.pathname);
-    }
-    setReplays(demos);
-    setSelectedMatchId(demos[0].matchId);
-    setActiveTab('overview');
-    showToast('已重新载入 4 局内置示范回放');
-  };
-
   const handleDeleteMatch = async (matchId: string) => {
     await deleteReplay(matchId);
     setReplays((prev) => {
@@ -427,9 +402,7 @@ export default function App() {
         watcherState={watcherState}
         onOpenAutoImport={() => setDrawerOpen(true)}
         onUploadFiles={handleUploadFiles}
-        onResetDemos={handleResetDemos}
         lastToast={toast}
-        replayCount={replays.length}
         isSharedMode={Boolean(sharedView && activeTab === 'overview')}
       />
 
@@ -493,15 +466,37 @@ export default function App() {
                     }}
                   />
                 ) : (
-                  <div className="mx-auto max-w-xl px-4 py-20 text-center">
-                    <p className="text-sm font-bold text-[#4E5361]">当前没有可分析的对局数据</p>
-                    <button
-                      type="button"
-                      onClick={handleResetDemos}
-                      className="mt-4 bg-[#111318] px-4 py-2 text-xs font-bold text-white hover:bg-[#C62828]"
-                    >
-                      加载 4 局内置示范回放
-                    </button>
+                  <div className="mx-auto max-w-xl px-4 py-24 text-center">
+                    <div className="border-2 border-[#111318] bg-[#FCFBF8]/92 px-6 py-8">
+                      <h2 className="text-lg font-black text-[#111318]">暂无回放记录</h2>
+                      <p className="mt-2 text-xs leading-relaxed text-[#4E5361]">
+                        绑定本机路径自动扫描，或直接导入由 REFramework 导出的对局 JSON 文件开始复盘。
+                      </p>
+                      <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => setDrawerOpen(true)}
+                          className="bg-[#162246] px-4 py-2 text-xs font-bold text-white hover:bg-[#111318]"
+                        >
+                          自动识别本地路径
+                        </button>
+                        <label className="cursor-pointer bg-[#C62828] px-4 py-2 text-xs font-bold text-white hover:bg-[#A81E22]">
+                          导入 JSON 回放
+                          <input
+                            type="file"
+                            accept=".json,application/json"
+                            multiple
+                            className="hidden"
+                            onChange={(e) => {
+                              if (e.target.files && e.target.files.length > 0) {
+                                void handleUploadFiles(e.target.files);
+                                e.target.value = '';
+                              }
+                            }}
+                          />
+                        </label>
+                      </div>
+                    </div>
                   </div>
                 )}
               </>

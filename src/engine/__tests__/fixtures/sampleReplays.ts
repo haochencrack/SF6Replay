@@ -1,4 +1,4 @@
-import type { FighterFrameState, FrameSnapshot, ReplayRecord, RoundRecord } from '../types/replay';
+import type { FighterFrameState, FrameSnapshot, ReplayRecord, RoundRecord } from '../../../types/replay';
 
 function baseFighter(overrides: Partial<FighterFrameState>): FighterFrameState {
   return {
