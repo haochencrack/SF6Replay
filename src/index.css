@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+@theme {
+  --color-washi: #f4f1ea;
+  --color-washi-deep: #eae5da;
+  --color-paper-white: #fcfbf8;
+  --color-rule: #d5cfc2;
+  --color-ink: #111318;
+  --color-ink-mid: #4e5361;
+  --color-ink-muted: #767b8a;
+  --color-indigo-hero: #162246;
+  --color-indigo-nav: #111a36;
+  --color-vermilion: #c62828;
+  --color-dragon-gold: #b38222;
+  --color-jade: #1d7a52;
+}
+
+:root {
+  color-scheme: light;
+}
+
+html,
+body {
+  background-color: #f4f1ea;
+  color: #111318;
+  font-family: "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetry-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.ink-rule {
+  border-color: #16181f;
+}
+
+/* Crisp light-paper scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #eae5da;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #b5ae9e;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #878070;
+}
