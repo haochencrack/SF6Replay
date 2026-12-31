@@ -1,12 +1,17 @@
--- SF6Replay - Offline Replay Exporter (REFramework Lua)
--- Schema Version: 1.0 (Compatible with SF6Replay Web App)
--- Uses SF6's real gBattle RE Engine layout (Player.mcPlayer, Team.mcTeam, Round, Game, sfix).
--- Safety: STRICTLY FOR OFFLINE REPLAY / LOCAL REVIEW. REFramework auto-disables Lua online.
--- Default: auto_record = false so menus/demos/training are NEVER recorded silently.
+-- SF6Replay - Silent Full-Auto Offline Replay Exporter (REFramework Lua)
+-- Schema Version: 1.0 (Compatible with SF6Replay Web App + Auto-Recorder Daemon)
+-- Features:
+--   1. True Replay-Only detection via gBattle.Setting.GameMode (app.EGameMode enum or value 24).
+--   2. Dynamic RE Engine enum reflection on gBattle.Setting.TeamData to auto-detect ALL 30 characters.
+--   3. Real vital_max (e.g. 10500 Alex), counter_dm_flag/counter_fw_flag, and cTeam.mWinCount.
+--   4. Writes recorder_signal.json on Replay start/end so the local Node daemon auto-starts/stops video capture.
+-- Safety: STRICTLY OFFLINE REPLAY MODE ONLY by default. REFramework auto-disables Lua online.
 -- Install: <SF6>/reframework/autorun/sf6_replay_exporter.lua
--- Output : <SF6>/reframework/data/sf6_replay_lab/replays/replay_<timestamp>.json
+-- Output : <SF6>/reframework/data/sf6_replay_lab/replays/<matchId>.json
 
-local EXPORT_DIR = "sf6_replay_lab/replays/"
+local DATA_DIR = "sf6_replay_lab/"
+local EXPORT_DIR = DATA_DIR .. "replays/"
+local SIGNAL_FILE = DATA_DIR .. "recorder_signal.json"
 local SCHEMA_VERSION = "1.0"
 
 local ROSTER = {
@@ -16,29 +21,40 @@ local ROSTER = {
     "dhalsim", "elena", "sagat", "cviper", "alex", "ingrid",
 }
 
-local CHAR_ID_MAP = {
-    [1] = "ryu", [2] = "luke", [3] = "kimberly", [4] = "chunli",
-    [5] = "manon", [6] = "zangief", [7] = "jp", [8] = "dhalsim",
-    [9] = "cammy", [10] = "ken", [11] = "deejay", [12] = "lily",
-    [13] = "aki", [14] = "rashid", [15] = "blanka", [16] = "juri",
-    [17] = "marisa", [18] = "guile", [19] = "ed", [20] = "ehonda",
-    [21] = "jamie", [22] = "akuma", [23] = "bison", [24] = "terry",
-    [25] = "mai", [26] = "elena", [27] = "sagat", [28] = "cviper",
-    [29] = "alex", [30] = "ingrid",
+local ENUM_CHAR_ALIASES = {
+    RYU = "ryu", KEN = "ken",
+    AKUMA = "akuma", GOUKI = "akuma", GOUKI_AKUMA = "akuma",
+    CAMMY = "cammy", LUKE = "luke",
+    CHUNLI = "chunli", CHUN_LI = "chunli", CHUN = "chunli",
+    GUILE = "guile", JURI = "juri",
+    BISON = "bison", MBISON = "bison", M_BISON = "bison", VEGA = "bison", VEGA_MBISON = "bison",
+    JP = "jp", ED = "ed", ZANGIEF = "zangief", RASHID = "rashid",
+    MARISA = "marisa", DEEJAY = "deejay", DEE_JAY = "deejay",
+    TERRY = "terry", MAI = "mai", JAMIE = "jamie",
+    MANON = "manon", AKI = "aki", A_K_I = "aki",
+    KIMBERLY = "kimberly", LILY = "lily", BLANKA = "blanka",
+    EHONDA = "ehonda", E_HONDA = "ehonda", HONDA = "ehonda",
+    DHALSIM = "dhalsim", ELENA = "elena", SAGAT = "sagat",
+    CVIPER = "cviper", C_VIPER = "cviper", VIPER = "cviper",
+    ALEX = "alex", INGRID = "ingrid",
 }
 
 local gBattleCache = nil
+local enum_cache = {}
+
 local state = {
-    auto_record = false, -- OFF by default so title demos/training are NOT recorded accidentally
+    auto_record = true,   -- Silent full-auto recording (guarded by only_replay = true!)
+    only_replay = true,   -- Strictly ignore training, title demos, arcade, etc.
     recording = false,
+    in_replay_mode = false,
     combat_live = false,
-    was_combat = false,
     match_id = nil,
     player_side = 1,
-    p1_char_idx = 1, -- 1 = ryu
-    p2_char_idx = 2, -- 2 = ken
-    raw_p1_cid = nil,
-    raw_p2_cid = nil,
+    p1_char_idx = 1,
+    p2_char_idx = 2,
+    p1_detected = false,
+    p2_detected = false,
+    detected_mode_label = "-",
     current_round = 1,
     last_round_no = nil,
     rounds = {},
@@ -49,12 +65,15 @@ local state = {
     prev_p2_guard = 0,
     prev_p1_dmg = 0,
     prev_p2_dmg = 0,
-    last_status = "Ready. Open a Replay and click Start Recording (or enable Auto-Record).",
+    last_p1_wins = 0,
+    last_p2_wins = 0,
+    last_status = "Waiting for Replay playback (auto-record ON, Replay-only)...",
     last_export = "None",
     live_p1_summary = "-",
     live_p2_summary = "-",
     total_frames_recorded = 0,
     idle_exit_ticks = 0,
+    end_round_wait = 0,
 }
 
 local function safe_field(obj, name)
@@ -87,6 +106,135 @@ local function roster_index_of(name)
     return nil
 end
 
+local function resolve_enum_name(type_def, int_val)
+    if type_def == nil or type(int_val) ~= "number" then return nil end
+    local ok_n, tname = pcall(function() return tostring(type_def:get_full_name()) end)
+    if not ok_n or not tname then return nil end
+    local map = enum_cache[tname]
+    if map == nil then
+        map = {}
+        pcall(function()
+            if not type_def:is_a("System.Enum") then return end
+            for _, sf in ipairs(type_def:get_fields()) do
+                if sf:is_static() then
+                    local ok_v, v = pcall(function() return sf:get_data(nil) end)
+                    if ok_v and type(v) == "number" then
+                        map[v] = tostring(sf:get_name())
+                    end
+                end
+            end
+        end)
+        enum_cache[tname] = map
+    end
+    return map[int_val]
+end
+
+local function write_signal(signal_state, extra)
+    local payload = {
+        state = signal_state,
+        updatedAt = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if extra then
+        for k, v in pairs(extra) do payload[k] = v end
+    end
+    pcall(function()
+        if json and json.dump_file then
+            json.dump_file(SIGNAL_FILE, payload)
+        else
+            fs.write(SIGNAL_FILE, json.dump_string(payload))
+        end
+    end)
+end
+
+local function normalize_enum_char_name(raw_name)
+    if not raw_name then return nil end
+    local cleaned = string.upper(tostring(raw_name))
+    -- Strip common prefixes/suffixes like EFighterType_ALEX or CHARA_JAMIE
+    for token, cid in pairs(ENUM_CHAR_ALIASES) do
+        if cleaned == token then return cid end
+    end
+    -- Try token split on underscore
+    for part in string.gmatch(cleaned, "[A-Z0-9]+") do
+        if ENUM_CHAR_ALIASES[part] then
+            return ENUM_CHAR_ALIASES[part]
+        end
+    end
+    return nil
+end
+
+-- Recursively inspect gBattle.Setting.TeamData[slot] for a character enum matching our 30-fighter roster
+local function detect_char_from_object(obj, depth, visited)
+    if obj == nil or depth > 3 then return nil end
+    local key = tostring(obj)
+    if visited[key] then return nil end
+    visited[key] = true
+
+    local ok_td, td = pcall(function() return obj:get_type_definition() end)
+    if not ok_td or td == nil then return nil end
+    local ok_f, fields = pcall(function() return td:get_fields() end)
+    if not ok_f or not fields then return nil end
+
+    -- Pass 1: prioritize fields whose names suggest fighter/character
+    for _, pass in ipairs({ 1, 2 }) do
+        for _, f in ipairs(fields) do
+            local fname = tostring(f:get_name() or "")
+            local lower = string.lower(fname)
+            local is_hint = (
+                string.find(lower, "fighter", 1, true) ~= nil or
+                string.find(lower, "chara", 1, true) ~= nil or
+                string.find(lower, "char", 1, true) ~= nil or
+                string.find(lower, "style", 1, true) ~= nil
+            )
+            if (pass == 1 and is_hint) or (pass == 2 and not is_hint) then
+                local ftype = f:get_type()
+                local tname = ""
+                pcall(function() tname = tostring(ftype:get_full_name()) end)
+                local ok_v, v = pcall(function() return f:get_data(obj) end)
+                if ok_v and v ~= nil then
+                    if type(v) == "number" then
+                        local ename = resolve_enum_name(ftype, v)
+                        if ename then
+                            local matched = normalize_enum_char_name(ename)
+                            if matched then return matched end
+                        end
+                    elseif type(v) == "string" then
+                        local matched = normalize_enum_char_name(v)
+                        if matched then return matched end
+                    elseif depth < 3 and (is_hint or string.find(tname, "Player", 1, true) or string.find(tname, "Team", 1, true)) then
+                        local is_arr = string.find(tname, "[]", 1, true) ~= nil
+                        if is_arr then
+                            local ok_el, el = pcall(function() return v[0] end)
+                            if ok_el and el ~= nil then
+                                local found = detect_char_from_object(el, depth + 1, visited)
+                                if found then return found end
+                            end
+                        else
+                            local found = detect_char_from_object(v, depth + 1, visited)
+                            if found then return found end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function detect_characters(sSetting)
+    if not sSetting then return nil, nil end
+    local c1, c2 = nil, nil
+    pcall(function()
+        local team_data = safe_field(sSetting, "TeamData")
+        if team_data then
+            local td0 = team_data[0]
+            local td1 = team_data[1]
+            if td0 then c1 = detect_char_from_object(td0, 0, {}) end
+            if td1 then c2 = detect_char_from_object(td1, 0, {}) end
+        end
+    end)
+    return c1, c2
+end
+
 local function get_battle_refs()
     if gBattleCache == nil then
         local ok, gb = pcall(function() return sdk.find_type_definition("gBattle") end)
@@ -94,18 +242,33 @@ local function get_battle_refs()
     end
     if gBattleCache == nil then return nil, nil, nil, nil, nil, nil end
 
-    local sPlayer, cPlayer, sTeam, cTeam, sRound, sGame = nil, nil, nil, nil, nil, nil
+    local sPlayer, cPlayer, sTeam, cTeam, sRound, sSetting = nil, nil, nil, nil, nil, nil
     pcall(function() sPlayer = gBattleCache:get_field("Player"):get_data(nil) end)
     pcall(function() sTeam = gBattleCache:get_field("Team"):get_data(nil) end)
     pcall(function() sRound = gBattleCache:get_field("Round"):get_data(nil) end)
-    pcall(function() sGame = gBattleCache:get_field("Game"):get_data(nil) end)
+    pcall(function() sSetting = gBattleCache:get_field("Setting"):get_data(nil) end)
     if sPlayer then cPlayer = safe_field(sPlayer, "mcPlayer") end
     if sTeam then cTeam = safe_field(sTeam, "mcTeam") end
-    return sPlayer, cPlayer, sTeam, cTeam, sRound, sGame
+    return sPlayer, cPlayer, sTeam, cTeam, sRound, sSetting
 end
 
--- Real SF6 combat check: both fighters have valid health cap (heal_new > 0).
--- Excludes menus, character select, and loading screens cleanly.
+local function check_is_replay_mode(sSetting)
+    if not sSetting then return false, "-" end
+    local gm = safe_field(sSetting, "GameMode")
+    if type(gm) ~= "number" then return false, "Unknown" end
+    local gm_td = sdk.find_type_definition("app.EGameMode")
+    local gm_name = resolve_enum_name(gm_td, gm)
+    local label = tostring(gm) .. (gm_name and (" (" .. gm_name .. ")") or "")
+    local is_replay = false
+    if gm_name and string.find(string.upper(gm_name), "REPLAY", 1, true) ~= nil then
+        is_replay = true
+    elseif gm == 24 then
+        -- Verified from live SF6 Replay probe_dump.txt (app.EGameMode = 24)
+        is_replay = true
+    end
+    return is_replay, label
+end
+
 local function is_combat_active(cPlayer)
     if not cPlayer then return false end
     local ok, active = pcall(function()
@@ -117,49 +280,6 @@ local function is_combat_active(cPlayer)
         return (cap0 ~= nil and cap0 > 0) and (cap1 ~= nil and cap1 > 0)
     end)
     return ok and active == true
-end
-
-local function try_detect_char_id(player_obj, team_obj, slot_idx)
-    local raw = nil
-    local candidates = { "CharaID", "chara_id", "FighterId", "fighter_id", "mCharaID", "mFighterID" }
-    for _, fname in ipairs(candidates) do
-        local v = safe_field(player_obj, fname)
-        if type(v) == "number" and v > 0 then
-            raw = v
-            break
-        end
-    end
-    if raw == nil and team_obj ~= nil then
-        for _, fname in ipairs(candidates) do
-            local v = safe_field(team_obj, fname)
-            if type(v) == "number" and v > 0 then
-                raw = v
-                break
-            end
-        end
-    end
-    -- Try gBattle.Setting / gBattle.Info if still nil
-    if raw == nil and gBattleCache ~= nil then
-        pcall(function()
-            local info = gBattleCache:get_field("Info"):get_data(nil)
-            local ps = info and (safe_field(info, "Players") or safe_field(info, "mPlayerInfo"))
-            local entry = ps and ps[slot_idx]
-            if entry then
-                for _, fname in ipairs(candidates) do
-                    local v = safe_field(entry, fname)
-                    if type(v) == "number" and v > 0 then
-                        raw = v
-                        break
-                    end
-                end
-            end
-        end)
-    end
-
-    if raw ~= nil and CHAR_ID_MAP[raw] then
-        return roster_index_of(CHAR_ID_MAP[raw]), raw
-    end
-    return nil, raw
 end
 
 local function read_fighter(player_obj, team_obj, prev_guard, prev_dmg)
@@ -188,14 +308,16 @@ local function read_fighter(player_obj, team_obj, prev_guard, prev_dmg)
     local cur_frame = 0
     local end_frame = 0
     local margin_frame = 0
+    local is_counter = false
 
     pcall(function()
         local hp = safe_field(player_obj, "vital_new")
         if type(hp) == "number" then f.hp = math.max(0, math.floor(hp)) end
 
-        local max_hp = safe_field(player_obj, "heal_new")
-        if type(max_hp) == "number" and max_hp >= f.hp and max_hp >= 9000 then
-            f.maxHp = math.floor(max_hp)
+        -- Real character max HP (e.g. Alex = 10500, Akuma = 9000)
+        local vmax = safe_field(player_obj, "vital_max")
+        if type(vmax) == "number" and vmax >= 8000 then
+            f.maxHp = math.floor(vmax)
         end
 
         local drive = safe_field(player_obj, "focus_new")
@@ -213,13 +335,13 @@ local function read_fighter(player_obj, team_obj, prev_guard, prev_dmg)
 
         local pos = safe_field(player_obj, "pos")
         if pos then
-            -- SF6 gBattle coordinates are in cm (-765..+765); convert to meters (-7.65..+7.65)
             f.x = round2(sfix_num(safe_field(pos, "x"), 0) / 100.0)
             f.y = round2(sfix_num(safe_field(pos, "y"), 0) / 100.0)
         end
 
         guard_time = math.floor(safe_field(player_obj, "guard_time") or 0)
         damage_time = math.floor(safe_field(player_obj, "damage_time") or 0)
+        is_counter = (safe_field(player_obj, "counter_dm_flag") == true) or (safe_field(player_obj, "counter_fw_flag") == true)
 
         local act_param = safe_field(player_obj, "mpActParam")
         local eng = nil
@@ -233,7 +355,6 @@ local function read_fighter(player_obj, team_obj, prev_guard, prev_dmg)
             end_frame = math.floor(sfix_num(eng:get_ActionFrameNum(), 0))
             margin_frame = math.floor(sfix_num(eng:get_MarginFrame(), 0))
             f.moveFrame = cur_frame
-            -- Prefer IASA (margin_frame) over total end_frame to avoid inflated frame advantage
             local target_end = (margin_frame > 0 and margin_frame > cur_frame) and margin_frame or end_frame
             if target_end > cur_frame then
                 f.recoveryLeft = math.min(45, target_end - cur_frame)
@@ -244,8 +365,10 @@ local function read_fighter(player_obj, team_obj, prev_guard, prev_dmg)
     if damage_time > 0 then
         f.state = "hitstun"
         f.stunLeft = damage_time
-        f.moveName = "Hitstun"
-        if prev_dmg == 0 then f.hitResult = "hit" end
+        f.moveName = is_counter and "Counter Hit" or "Hitstun"
+        if prev_dmg == 0 then
+            f.hitResult = is_counter and "counter" or "hit"
+        end
     elseif guard_time > 0 then
         f.state = "blockstun"
         f.stunLeft = guard_time
@@ -296,30 +419,42 @@ end
 local function export_json()
     flush_round(nil)
     if #state.rounds == 0 then
-        state.last_status = "No frames recorded yet."
         state.recording = false
+        write_signal("idle", { lastMatchId = state.match_id or "" })
         return
     end
 
-    local p1_wins, p2_wins = 0, 0
-    for _, r in ipairs(state.rounds) do
-        if r.winnerSide == 1 then p1_wins = p1_wins + 1 else p2_wins = p2_wins + 1 end
+    -- Use real cTeam.mWinCount if available, otherwise tally round winners
+    local match_winner = 1
+    if state.last_p1_wins > state.last_p2_wins then
+        match_winner = 1
+    elseif state.last_p2_wins > state.last_p1_wins then
+        match_winner = 2
+    else
+        local w1, w2 = 0, 0
+        for _, r in ipairs(state.rounds) do
+            if r.winnerSide == 1 then w1 = w1 + 1 else w2 = w2 + 1 end
+        end
+        match_winner = (w1 >= w2) and 1 or 2
     end
-    local match_winner = (p1_wins >= p2_wins) and 1 or 2
+
+    local mid = state.match_id or ("sf6-" .. os.date("%Y%m%d-%H%M%S"))
+    local p1_char = ROSTER[state.p1_char_idx] or "ryu"
+    local p2_char = ROSTER[state.p2_char_idx] or "ken"
 
     local payload = {
         schemaVersion = SCHEMA_VERSION,
-        matchId = state.match_id or ("sf6-" .. os.date("%Y%m%d-%H%M%S")),
+        matchId = mid,
         playedAt = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-        gameVersion = "SF6 Live Export",
+        gameVersion = "SF6 Replay Export",
         playerSide = state.player_side,
-        p1 = { name = "P1", characterId = ROSTER[state.p1_char_idx] or "ryu", mr = 0 },
-        p2 = { name = "P2", characterId = ROSTER[state.p2_char_idx] or "ken", mr = 0 },
+        p1 = { name = "P1", characterId = p1_char, mr = 0 },
+        p2 = { name = "P2", characterId = p2_char, mr = 0 },
         winnerSide = match_winner,
         rounds = state.rounds,
     }
 
-    local filename = EXPORT_DIR .. "replay_" .. os.date("%Y%m%d_%H%M%S") .. ".json"
+    local filename = EXPORT_DIR .. mid .. ".json"
     local ok = false
     local err_msg = nil
 
@@ -336,10 +471,18 @@ local function export_json()
     end
 
     if ok then
-        state.last_export = filename
-        state.last_status = "EXPORTED: reframework/data/" .. filename
+        state.last_export = mid .. ".json (" .. p1_char .. " vs " .. p2_char .. ")"
+        state.last_status = "AUTO-EXPORTED: " .. state.last_export
+        write_signal("idle", {
+            lastMatchId = mid,
+            jsonFile = mid .. ".json",
+            p1 = p1_char,
+            p2 = p2_char,
+            endedAt = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+        })
     else
         state.last_status = "EXPORT ERROR: " .. tostring(err_msg)
+        write_signal("idle", { lastMatchId = mid, error = tostring(err_msg) })
     end
 
     state.recording = false
@@ -349,10 +492,11 @@ local function export_json()
     state.last_round_no = nil
     state.total_frames_recorded = 0
     state.idle_exit_ticks = 0
+    state.end_round_wait = 0
     state.match_id = nil
 end
 
-local function start_new_recording(cPlayer, cTeam)
+local function start_new_recording(sSetting)
     state.recording = true
     state.current_round = 1
     state.last_round_no = nil
@@ -360,42 +504,68 @@ local function start_new_recording(cPlayer, cTeam)
     state.frames = {}
     state.total_frames_recorded = 0
     state.idle_exit_ticks = 0
+    state.end_round_wait = 0
     state.prev_p1_guard = 0
     state.prev_p2_guard = 0
     state.prev_p1_dmg = 0
     state.prev_p2_dmg = 0
+    state.last_p1_wins = 0
+    state.last_p2_wins = 0
     state.match_id = "sf6-" .. os.date("%Y%m%d-%H%M%S")
 
-    if cPlayer then
-        local p0, p1 = nil, nil
-        local t0, t1 = nil, nil
-        pcall(function() p0 = cPlayer[0]; p1 = cPlayer[1] end)
-        if cTeam then pcall(function() t0 = cTeam[0]; t1 = cTeam[1] end) end
-        local idx1, raw1 = try_detect_char_id(p0, t0, 0)
-        local idx2, raw2 = try_detect_char_id(p1, t1, 1)
-        state.raw_p1_cid = raw1
-        state.raw_p2_cid = raw2
-        if idx1 then state.p1_char_idx = idx1 end
-        if idx2 then state.p2_char_idx = idx2 end
-    end
-    state.last_status = "Recording... (" .. state.match_id .. ")"
+    local d1, d2 = detect_characters(sSetting)
+    state.p1_detected = (d1 ~= nil)
+    state.p2_detected = (d2 ~= nil)
+    if d1 and roster_index_of(d1) then state.p1_char_idx = roster_index_of(d1) end
+    if d2 and roster_index_of(d2) then state.p2_char_idx = roster_index_of(d2) end
+
+    local p1_char = ROSTER[state.p1_char_idx] or "ryu"
+    local p2_char = ROSTER[state.p2_char_idx] or "ken"
+    state.last_status = "Recording Replay: " .. p1_char .. " vs " .. p2_char
+
+    write_signal("recording", {
+        matchId = state.match_id,
+        p1 = p1_char,
+        p2 = p2_char,
+        startedAt = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    })
 end
 
 re.on_pre_application_entry("UpdateBehavior", function()
-    local _, cPlayer, _, cTeam, sRound = get_battle_refs()
+    local _, cPlayer, _, cTeam, sRound, sSetting = get_battle_refs()
+    local is_replay, mode_label = check_is_replay_mode(sSetting)
+    state.in_replay_mode = is_replay
+    state.detected_mode_label = mode_label
+
     local live = is_combat_active(cPlayer)
     state.combat_live = live
 
-    if live then
+    local allowed_mode = (not state.only_replay) or is_replay
+
+    if live and allowed_mode then
         state.idle_exit_ticks = 0
+        state.end_round_wait = 0
+
+        if state.auto_record and not state.recording then
+            start_new_recording(sSetting)
+        end
+
         local p1_obj, p2_obj, t1_obj, t2_obj = nil, nil, nil, nil
         pcall(function() p1_obj = cPlayer[0]; p2_obj = cPlayer[1] end)
         if cTeam then pcall(function() t1_obj = cTeam[0]; t2_obj = cTeam[1] end) end
 
+        if t1_obj then
+            local w1 = safe_field(t1_obj, "mWinCount")
+            if type(w1) == "number" then state.last_p1_wins = w1 end
+        end
+        if t2_obj then
+            local w2 = safe_field(t2_obj, "mWinCount")
+            if type(w2) == "number" then state.last_p2_wins = w2 end
+        end
+
         local p1, g1, d1 = read_fighter(p1_obj, t1_obj, state.prev_p1_guard, state.prev_p1_dmg)
         local p2, g2, d2 = read_fighter(p2_obj, t2_obj, state.prev_p2_guard, state.prev_p2_dmg)
 
-        -- Compute clamped realistic frame advantage on block
         if p1.hitResult == "block" and p2.recoveryLeft > 0 then
             local adv = math.max(-25, math.min(25, p2.recoveryLeft - g1))
             p1.frameAdv = adv
@@ -408,17 +578,13 @@ re.on_pre_application_entry("UpdateBehavior", function()
         end
 
         state.live_p1_summary = string.format(
-            "HP %d | DR %d | SA %d | X %.2fm | Act %d | G %d H %d",
-            p1.hp, p1.drive, p1.superMeter, p1.x, p1.actionId, g1, d1
+            "HP %d/%d | DR %d | SA %d | X %.2fm | G %d H %d",
+            p1.hp, p1.maxHp, p1.drive, p1.superMeter, p1.x, g1, d1
         )
         state.live_p2_summary = string.format(
-            "HP %d | DR %d | SA %d | X %.2fm | Act %d | G %d H %d",
-            p2.hp, p2.drive, p2.superMeter, p2.x, p2.actionId, g2, d2
+            "HP %d/%d | DR %d | SA %d | X %.2fm | G %d H %d",
+            p2.hp, p2.maxHp, p2.drive, p2.superMeter, p2.x, g2, d2
         )
-
-        if state.auto_record and not state.was_combat and not state.recording then
-            start_new_recording(cPlayer, cTeam)
-        end
 
         if state.recording then
             local round_no = sRound and safe_field(sRound, "RoundNo") or nil
@@ -445,57 +611,67 @@ re.on_pre_application_entry("UpdateBehavior", function()
         state.prev_p1_dmg = d1
         state.prev_p2_dmg = d2
     elseif state.recording then
-        -- Grace period (~120 ticks) so round-end cutscenes don't prematurely end the match
-        state.idle_exit_ticks = state.idle_exit_ticks + 1
-        if state.auto_record and state.idle_exit_ticks > 120 then
+        -- Between rounds vs match end:
+        -- If Replay mode ended OR idle too long (~180 frames = 3s) OR a player won 2 rounds and KO finished
+        if not is_replay and state.only_replay then
             export_json()
+        else
+            state.idle_exit_ticks = state.idle_exit_ticks + 1
+            local match_decided = (state.last_p1_wins >= 2 or state.last_p2_wins >= 2)
+            local limit = match_decided and 90 or 240
+            if state.auto_record and state.idle_exit_ticks > limit then
+                export_json()
+            end
         end
     end
-
-    state.was_combat = live
 end)
 
 re.on_draw_ui(function()
-    if imgui.tree_node("SF6Replay - Exporter") then
+    if imgui.tree_node("SF6Replay - Auto Exporter") then
         imgui.text_colored(
-            "Combat Active: " .. (state.combat_live and "YES (In Match/Replay)" or "NO (Menu / Idle)"),
-            state.combat_live and 0xFF50FA7B or 0xFFFFB86C
+            string.format("GameMode: %s | Replay: %s", state.detected_mode_label, state.in_replay_mode and "YES" or "NO"),
+            state.in_replay_mode and 0xFF50FA7B or 0xFFFFB86C
         )
         imgui.text("Status: " .. state.last_status)
         imgui.text("Last Export: " .. state.last_export)
+        imgui.text(string.format(
+            "Detected: P1=%s (%s) | P2=%s (%s) | Wins %d-%d",
+            ROSTER[state.p1_char_idx] or "?", state.p1_detected and "auto" or "manual",
+            ROSTER[state.p2_char_idx] or "?", state.p2_detected and "auto" or "manual",
+            state.last_p1_wins, state.last_p2_wins
+        ))
         imgui.separator()
 
         imgui.text("P1: " .. state.live_p1_summary)
         imgui.text("P2: " .. state.live_p2_summary)
-        if state.raw_p1_cid or state.raw_p2_cid then
-            imgui.text(string.format("Detected Raw CharID -> P1: %s | P2: %s", tostring(state.raw_p1_cid), tostring(state.raw_p2_cid)))
-        end
         imgui.separator()
 
-        local ca, va = imgui.checkbox("Auto-Record (OFF by default to skip demos/training)", state.auto_record)
+        local ca, va = imgui.checkbox("Silent Auto-Record + Video Signal", state.auto_record)
         if ca then state.auto_record = va end
+
+        local co, vo = imgui.checkbox("Replay Mode ONLY (skip Training/Demos)", state.only_replay)
+        if co then state.only_replay = vo end
 
         local cs, vs = imgui.slider_int("My Side (1=P1, 2=P2)", state.player_side, 1, 2)
         if cs then state.player_side = vs end
 
-        local cp1, vp1 = imgui.combo("P1 Character", state.p1_char_idx, ROSTER)
+        local cp1, vp1 = imgui.combo("P1 Override", state.p1_char_idx, ROSTER)
         if cp1 then state.p1_char_idx = vp1 end
 
-        local cp2, vp2 = imgui.combo("P2 Character", state.p2_char_idx, ROSTER)
+        local cp2, vp2 = imgui.combo("P2 Override", state.p2_char_idx, ROSTER)
         if cp2 then state.p2_char_idx = vp2 end
 
         imgui.text(string.format(
-            "Recording: %s | Round: %d | Frames: %d (Total: %d)",
+            "Recording: %s | Round: %d | Frames: %d",
             state.recording and "ON" or "OFF",
             state.current_round,
-            #state.frames,
             state.total_frames_recorded
         ))
 
         if not state.recording then
             if imgui.button("Start Recording Now") then
-                local _, cPlayer, _, cTeam = get_battle_refs()
-                start_new_recording(cPlayer, cTeam)
+                local _, _, _, _, _, sSetting = get_battle_refs()
+                start_new_recording(sSetting)
             end
         else
             if imgui.button("Stop & Export JSON Now") then

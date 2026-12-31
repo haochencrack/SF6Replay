@@ -10,6 +10,7 @@ interface TopNavProps {
   autoConnected: boolean;
   detectedDirCount: number;
   discoveredVideoCount: number;
+  isRecordingVideo?: boolean;
   watcherState: WatcherState;
   onOpenAutoImport: () => void;
   onUploadFiles: (files: FileList) => void;
@@ -29,6 +30,7 @@ export function TopNav({
   autoConnected,
   detectedDirCount,
   discoveredVideoCount,
+  isRecordingVideo = false,
   watcherState,
   onOpenAutoImport,
   onUploadFiles,
@@ -88,6 +90,11 @@ export function TopNav({
 
         {/* Right Controls */}
         <div className="flex shrink-0 items-center gap-2">
+          {isRecordingVideo && (
+            <span className="flex items-center gap-1 bg-[#C62828] px-2 py-1 text-[10px] font-black text-white">
+              ● 录制中
+            </span>
+          )}
           <button
             type="button"
             onClick={onOpenAutoImport}

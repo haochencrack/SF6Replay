@@ -1,4 +1,4 @@
--- SF6Replay - Offline gBattle Field Probe (REFramework Lua)
+-- SF6Replay - Offline gBattle Field Probe (v3, REFramework Lua)
 -- Safety: OFFLINE REPLAY / TRAINING INSPECTION ONLY.
 -- Install: <SF6>/reframework/autorun/sf6_replay_probe.lua
 -- Usage: Open a Replay in SF6 -> Press Insert -> Script Generated UI -> SF6Replay - Field Probe
@@ -6,12 +6,13 @@
 local OUTPUT_DIR = "sf6_replay_lab"
 local OUTPUT_FILE = OUTPUT_DIR .. "/probe_dump.txt"
 local last_status = "Ready. Open a Replay and click Dump."
+local enum_cache = {}
 
 local FILTER_KEYWORDS = {
     "chara", "fighter", "burn", "counter", "punish", "combo", "round",
     "mode", "replay", "style", "catch", "dmg", "guard", "focus", "vital",
     "super", "gauge", "win", "timer", "stage", "match", "name", "player",
-    "side", "team", "phase", "state", "flow", "battle", "id",
+    "side", "team", "phase", "state", "flow", "battle", "id", "kind", "type",
 }
 
 local function sfix_num(val)
@@ -32,6 +33,30 @@ local function safe_field(obj, name)
     return ok2 and val2 or nil
 end
 
+local function resolve_enum_name(field_type, val)
+    if field_type == nil or type(val) ~= "number" then return nil end
+    local ok_n, tname = pcall(function() return tostring(field_type:get_full_name()) end)
+    if not ok_n or not tname then return nil end
+    local map = enum_cache[tname]
+    if map == nil then
+        map = {}
+        pcall(function()
+            local is_enum = field_type:is_a("System.Enum")
+            if not is_enum then return end
+            for _, sf in ipairs(field_type:get_fields()) do
+                if sf:is_static() then
+                    local ok_v, v = pcall(function() return sf:get_data(nil) end)
+                    if ok_v and type(v) == "number" then
+                        map[v] = tostring(sf:get_name())
+                    end
+                end
+            end
+        end)
+        enum_cache[tname] = map
+    end
+    return map[val]
+end
+
 local function matches_any_keyword(name)
     local lower = string.lower(tostring(name or ""))
     for _, kw in ipairs(FILTER_KEYWORDS) do
@@ -42,41 +67,53 @@ local function matches_any_keyword(name)
     return false
 end
 
-local function dump_matching_fields(lines, label, obj, limit)
-    limit = limit or 80
+local function dump_object_recursive(lines, label, obj, depth, max_depth, limit)
     if obj == nil then
-        table.insert(lines, label .. ": <nil>")
+        table.insert(lines, string.rep("  ", depth) .. label .. ": <nil>")
         return
     end
     local ok_td, td = pcall(function() return obj:get_type_definition() end)
     if not ok_td or td == nil then
-        table.insert(lines, label .. ": <no type_definition>")
+        table.insert(lines, string.rep("  ", depth) .. label .. " = " .. tostring(obj))
         return
     end
-    table.insert(lines, label .. " [" .. tostring(td:get_full_name()) .. "]")
+    table.insert(lines, string.rep("  ", depth) .. label .. " [" .. tostring(td:get_full_name()) .. "]")
     local ok_f, fields = pcall(function() return td:get_fields() end)
     if not ok_f or not fields then return end
     local count = 0
     for _, f in ipairs(fields) do
         local fname = tostring(f:get_name() or "")
-        if matches_any_keyword(fname) then
+        if depth > 0 or matches_any_keyword(fname) then
             count = count + 1
             if count > limit then
-                table.insert(lines, "  ... (truncated at " .. tostring(limit) .. ")")
+                table.insert(lines, string.rep("  ", depth + 1) .. "... (truncated)")
                 break
             end
             local ftype = f:get_type()
             local tname = ftype and tostring(ftype:get_full_name()) or "?"
-            local val_str = ""
             local ok_v, v = pcall(function() return f:get_data(obj) end)
             if ok_v and (type(v) == "number" or type(v) == "boolean" or type(v) == "string") then
-                val_str = " = " .. tostring(v)
+                local ename = (type(v) == "number") and resolve_enum_name(ftype, v) or nil
+                local suffix = ename and (" (" .. ename .. ")") or ""
+                table.insert(lines, string.rep("  ", depth + 1) .. fname .. " : " .. tname .. " = " .. tostring(v) .. suffix)
+            elseif ok_v and v ~= nil and depth < max_depth then
+                local is_arr = false
+                pcall(function() is_arr = string.find(tname, "[]", 1, true) ~= nil end)
+                if is_arr then
+                    table.insert(lines, string.rep("  ", depth + 1) .. fname .. " : " .. tname)
+                    for i = 0, 1 do
+                        local ok_el, el = pcall(function() return v[i] end)
+                        if ok_el and el ~= nil then
+                            dump_object_recursive(lines, fname .. "[" .. tostring(i) .. "]", el, depth + 2, max_depth, 35)
+                        end
+                    end
+                else
+                    dump_object_recursive(lines, fname, v, depth + 1, max_depth, 35)
+                end
+            else
+                table.insert(lines, string.rep("  ", depth + 1) .. fname .. " : " .. tname)
             end
-            table.insert(lines, "  field: " .. fname .. " : " .. tname .. val_str)
         end
-    end
-    if count == 0 then
-        table.insert(lines, "  (no keyword matches)")
     end
 end
 
@@ -95,7 +132,7 @@ end
 
 local function run_probe()
     local lines = {
-        "=== SF6Replay gBattle Field Probe (v2) ===",
+        "=== SF6Replay gBattle Field Probe (v3) ===",
         "Time: " .. os.date("%Y-%m-%d %H:%M:%S"),
         "Combat Live (both heal_new > 0): " .. tostring(check_gbattle_live()),
         "",
@@ -105,19 +142,46 @@ local function run_probe()
     if not ok_gb or gB == nil then
         table.insert(lines, "ERROR: gBattle type_definition not found!")
     else
-        local sPlayer, sTeam, sGame, sRound, sSetting, sInfo = nil, nil, nil, nil, nil, nil
-        pcall(function() sPlayer = gB:get_field("Player"):get_data(nil) end)
-        pcall(function() sTeam = gB:get_field("Team"):get_data(nil) end)
-        pcall(function() sGame = gB:get_field("Game"):get_data(nil) end)
-        pcall(function() sRound = gB:get_field("Round"):get_data(nil) end)
+        local sSetting, sRound, sGame, sTeam, sPlayer = nil, nil, nil, nil, nil
         pcall(function() sSetting = gB:get_field("Setting"):get_data(nil) end)
-        pcall(function() sInfo = gB:get_field("Info"):get_data(nil) end)
+        pcall(function() sRound = gB:get_field("Round"):get_data(nil) end)
+        pcall(function() sGame = gB:get_field("Game"):get_data(nil) end)
+        pcall(function() sTeam = gB:get_field("Team"):get_data(nil) end)
+        pcall(function() sPlayer = gB:get_field("Player"):get_data(nil) end)
 
-        if sRound then
-            table.insert(lines, "sRound.RoundNo = " .. tostring(safe_field(sRound, "RoundNo")))
+        if sSetting then
+            local gm = safe_field(sSetting, "GameMode")
+            local gm_td = sdk.find_type_definition("app.EGameMode")
+            local gm_name = (type(gm) == "number") and resolve_enum_name(gm_td, gm) or nil
+            table.insert(lines, string.format("sSetting.GameMode = %s (%s)", tostring(gm), tostring(gm_name)))
+            table.insert(lines, "")
+            dump_object_recursive(lines, "sSetting", sSetting, 0, 2, 50)
+            table.insert(lines, "")
+            local team_data = safe_field(sSetting, "TeamData")
+            if team_data then
+                for i = 0, 1 do
+                    local td_item = nil
+                    pcall(function() td_item = team_data[i] end)
+                    if td_item then
+                        dump_object_recursive(lines, "sSetting.TeamData[" .. tostring(i) .. "]", td_item, 0, 2, 50)
+                        table.insert(lines, "")
+                    end
+                end
+            end
         end
-        if sGame then
-            table.insert(lines, "sGame.stage_timer = " .. tostring(safe_field(sGame, "stage_timer")))
+
+        if sTeam then
+            local cTeam = safe_field(sTeam, "mcTeam")
+            if cTeam then
+                for i = 0, 1 do
+                    local t = nil
+                    pcall(function() t = cTeam[i] end)
+                    if t then
+                        table.insert(lines, string.format("cTeam[%d].mSuperGauge=%s mWinCount=%s",
+                            i, tostring(safe_field(t, "mSuperGauge")), tostring(safe_field(t, "mWinCount"))))
+                    end
+                end
+            end
         end
 
         if sPlayer then
@@ -126,76 +190,30 @@ local function run_probe()
                 for idx = 0, 1 do
                     local p = nil
                     pcall(function() p = cPlayer[idx] end)
-                    table.insert(lines, "")
-                    table.insert(lines, string.format("[Player P%d Live Snapshot]", idx + 1))
                     if p then
                         local pos = safe_field(p, "pos")
-                        local eng = nil
-                        pcall(function() eng = p.mpActParam.ActionPart._Engine end)
-                        table.insert(lines, "  vital_new    = " .. tostring(safe_field(p, "vital_new")))
-                        table.insert(lines, "  heal_new     = " .. tostring(safe_field(p, "heal_new")))
-                        table.insert(lines, "  focus_new    = " .. tostring(safe_field(p, "focus_new")))
-                        table.insert(lines, "  guard_time   = " .. tostring(safe_field(p, "guard_time")))
-                        table.insert(lines, "  damage_time  = " .. tostring(safe_field(p, "damage_time")))
-                        table.insert(lines, "  hit_stop     = " .. tostring(safe_field(p, "hit_stop")))
-                        table.insert(lines, "  pose_st      = " .. tostring(safe_field(p, "pose_st")))
-                        table.insert(lines, "  pos.x (m)    = " .. tostring(pos and ((sfix_num(safe_field(pos, "x")) or 0) / 100.0) or nil))
-                        table.insert(lines, "  pos.y (m)    = " .. tostring(pos and ((sfix_num(safe_field(pos, "y")) or 0) / 100.0) or nil))
-                        table.insert(lines, "  CharaID      = " .. tostring(safe_field(p, "CharaID") or safe_field(p, "chara_id") or safe_field(p, "fighter_id")))
-                        if eng then
-                            pcall(function() table.insert(lines, "  ActionID     = " .. tostring(eng:get_ActionID())) end)
-                            pcall(function() table.insert(lines, "  ActionFrame  = " .. tostring(sfix_num(eng:get_ActionFrame()))) end)
-                            pcall(function() table.insert(lines, "  ActionEnd    = " .. tostring(sfix_num(eng:get_ActionFrameNum()))) end)
-                            pcall(function() table.insert(lines, "  MarginFrame  = " .. tostring(sfix_num(eng:get_MarginFrame()))) end)
-                        end
+                        table.insert(lines, string.format(
+                            "P%d: vital=%s/%s focus=%s x=%.2fm y=%.2fm guard=%s dmg=%s counter=%s/%s",
+                            idx + 1,
+                            tostring(safe_field(p, "vital_new")),
+                            tostring(safe_field(p, "vital_max")),
+                            tostring(safe_field(p, "focus_new")),
+                            (pos and (sfix_num(safe_field(pos, "x")) or 0) / 100.0 or 0),
+                            (pos and (sfix_num(safe_field(pos, "y")) or 0) / 100.0 or 0),
+                            tostring(safe_field(p, "guard_time")),
+                            tostring(safe_field(p, "damage_time")),
+                            tostring(safe_field(p, "counter_dm_flag")),
+                            tostring(safe_field(p, "counter_fw_flag"))
+                        ))
                     end
                 end
-                table.insert(lines, "")
-                local p0 = nil
-                pcall(function() p0 = cPlayer[0] end)
-                dump_matching_fields(lines, "cPlayer[0] matched fields", p0, 90)
             end
         end
-
-        if sTeam then
-            local cTeam = safe_field(sTeam, "mcTeam")
-            if cTeam then
-                table.insert(lines, "")
-                for idx = 0, 1 do
-                    local t = nil
-                    pcall(function() t = cTeam[idx] end)
-                    if t then
-                        table.insert(lines, string.format("cTeam[%d].mSuperGauge = %s", idx, tostring(safe_field(t, "mSuperGauge"))))
-                    end
-                end
-                local t0 = nil
-                pcall(function() t0 = cTeam[0] end)
-                dump_matching_fields(lines, "cTeam[0] matched fields", t0, 60)
-            end
-        end
-
-        table.insert(lines, "")
-        dump_matching_fields(lines, "sRound matched fields", sRound, 40)
-        table.insert(lines, "")
-        dump_matching_fields(lines, "sGame matched fields", sGame, 60)
-        table.insert(lines, "")
-        dump_matching_fields(lines, "sSetting matched fields", sSetting, 60)
-        table.insert(lines, "")
-        dump_matching_fields(lines, "sInfo matched fields", sInfo, 60)
     end
 
-    table.insert(lines, "")
-    table.insert(lines, "[Extra Singletons]")
-    local ok_fm, fm = pcall(function() return sdk.get_managed_singleton("app.bFlowManager") end)
-    if ok_fm and fm then
-        dump_matching_fields(lines, "app.bFlowManager matched fields", fm, 60)
-    end
-
-    local content = table.concat(lines, "\n")
     local ok_write, err = pcall(function()
-        fs.write(OUTPUT_FILE, content)
+        fs.write(OUTPUT_FILE, table.concat(lines, "\n"))
     end)
-
     if ok_write then
         last_status = "SAVED: reframework/data/" .. OUTPUT_FILE
     else
@@ -208,7 +226,7 @@ re.on_draw_ui(function()
         local live = check_gbattle_live()
         imgui.text("Combat Active: " .. (live and "YES (In Match/Replay)" or "NO (Menu / Idle)"))
         imgui.text_colored(last_status, live and 0xFF50FA7B or 0xFFFFB86C)
-        if imgui.button("Dump gBattle & Replay Info -> probe_dump.txt") then
+        if imgui.button("Dump gBattle TeamData & GameMode -> probe_dump.txt") then
             run_probe()
         end
         imgui.tree_pop()

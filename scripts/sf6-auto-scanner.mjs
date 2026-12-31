@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createAutoRecorder, getAutoRecordOutputDir } from './sf6-auto-recorder.mjs';
 
 const SKIP_DIRS = new Set([
   'natives',
@@ -158,9 +159,10 @@ export function detectWindowsPaths(customPaths = []) {
     );
   }
 
-  // 2. Standard Windows recording directories
+  // 2. Standard Windows recording directories (SF6Replay auto-record dir first)
   const home = os.homedir();
   const videoCandidates = [
+    { p: getAutoRecordOutputDir(), label: 'SF6Replay 自动录制' },
     { p: path.join(home, 'Videos', 'Street Fighter 6'), label: '系统视频 / Street Fighter 6' },
     { p: path.join(home, 'Videos', 'OBS'), label: '系统视频 / OBS' },
     { p: path.join(home, 'Videos', 'Captures'), label: '系统视频 / Windows 捕获' },
@@ -241,7 +243,24 @@ export function createAutoScannerState(apiPrefix = '/api/local') {
         // ignore write errors
       }
     },
+    recorder: null,
   };
+
+  state.recorder = createAutoRecorder({
+    getSignalPaths: () =>
+      state.detectedPaths
+        .filter((d) => d.kind === 'sf6_replays')
+        .map((d) => path.join(path.dirname(d.path), 'recorder_signal.json')),
+    onRecordingComplete: () => {
+      try {
+        scanAllPaths(state);
+      } catch {
+        // ignore rescan errors
+      }
+    },
+  });
+  scanAllPaths(state);
+  state.recorder.start();
 
   return state;
 }
@@ -413,7 +432,22 @@ export async function handleLocalApiRequest(req, res, state, subPath) {
       replayCount: state.replays.length,
       videoCount: state.videos.length,
       scannedAt: state.scannedAt,
+      recorder: state.recorder?.getStatus() ?? null,
     });
+    return;
+  }
+
+  if (req.method === 'POST' && route === '/recorder') {
+    try {
+      const body = await readJsonBody(req);
+      const recorder = state.recorder?.updateSettings({
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        preferredBackend: body.preferredBackend,
+      });
+      sendJson(res, 200, { ok: true, recorder });
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: String(err?.message || err) });
+    }
     return;
   }
 

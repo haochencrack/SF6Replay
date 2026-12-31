@@ -26,6 +26,7 @@ import {
   shouldAutoConnectLocalApi,
   triggerLocalRescan,
   updateCustomLocalPath,
+  updateLocalRecorderSettings,
   type AutoDetectSnapshot,
 } from './storage/localAutoImport';
 import type { MatchAnalysis, ReplayRecord } from './types/replay';
@@ -291,6 +292,19 @@ export default function App() {
     }
   };
 
+  const handleUpdateRecorder = async (patch: {
+    enabled?: boolean;
+    preferredBackend?: 'auto' | 'obs' | 'ffmpeg';
+  }) => {
+    const baseUrl = autoSnapshot?.baseUrl ?? getDefaultLocalApiBase();
+    try {
+      const recorder = await updateLocalRecorderSettings(baseUrl, patch);
+      setAutoSnapshot((prev) => (prev ? { ...prev, recorder } : prev));
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : '更新自动录制设置失败');
+    }
+  };
+
   const handleUploadFiles = async (files: FileList) => {
     const imported: ReplayRecord[] = [];
     const errors: string[] = [];
@@ -399,6 +413,7 @@ export default function App() {
         autoConnected={Boolean(autoSnapshot?.connected)}
         detectedDirCount={detectedDirCount}
         discoveredVideoCount={discoveredVideos.length}
+        isRecordingVideo={Boolean(autoSnapshot?.recorder?.isRecording)}
         watcherState={watcherState}
         onOpenAutoImport={() => setDrawerOpen(true)}
         onUploadFiles={handleUploadFiles}
@@ -420,6 +435,7 @@ export default function App() {
         onBindBrowserFolder={() => void handleBindFolder()}
         onReconnectBrowserFolder={() => void handleReconnectFolder()}
         onDisconnectBrowserFolder={() => void handleDisconnectFolder()}
+        onUpdateRecorder={(patch) => void handleUpdateRecorder(patch)}
       />
 
       <main className="flex-1">

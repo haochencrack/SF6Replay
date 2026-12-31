@@ -10,6 +10,21 @@ export interface DetectedPathInfo {
   videoCount?: number;
 }
 
+export interface RecorderStatus {
+  enabled: boolean;
+  preferredBackend: 'auto' | 'obs' | 'ffmpeg';
+  isRecording: boolean;
+  activeBackend: 'obs' | 'ffmpeg' | null;
+  activeMatchId: string | null;
+  ffmpegAvailable: boolean;
+  nvencAvailable: boolean;
+  obsWsEnabled: boolean;
+  obsAvailable: boolean;
+  outputDir: string;
+  lastRecordedFile: string | null;
+  lastError: string | null;
+}
+
 export interface AutoDetectSnapshot {
   connected: boolean;
   baseUrl: string;
@@ -18,6 +33,7 @@ export interface AutoDetectSnapshot {
   replays: ReplayRecord[];
   videos: VideoCandidate[];
   scannedAt: string | null;
+  recorder?: RecorderStatus | null;
 }
 
 const OPT_IN_KEY = 'sf6-replay-lab-bridge-optin';
@@ -60,6 +76,7 @@ export async function fetchLocalAutoDetect(baseUrl: string): Promise<AutoDetectS
     detectedPaths: DetectedPathInfo[];
     customPaths: string[];
     scannedAt: string | null;
+    recorder?: RecorderStatus | null;
   };
   const replaysData = (await replaysRes.json()) as { replays: ReplayRecord[] };
   const videosData = (await videosRes.json()) as { videos: VideoCandidate[] };
@@ -72,7 +89,24 @@ export async function fetchLocalAutoDetect(baseUrl: string): Promise<AutoDetectS
     replays: replaysData.replays ?? [],
     videos: videosData.videos ?? [],
     scannedAt: statusData.scannedAt ?? null,
+    recorder: statusData.recorder ?? null,
   };
+}
+
+export async function updateLocalRecorderSettings(
+  baseUrl: string,
+  patch: { enabled?: boolean; preferredBackend?: 'auto' | 'obs' | 'ffmpeg' }
+): Promise<RecorderStatus> {
+  const res = await fetch(`${baseUrl}/recorder`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  const data = (await res.json()) as { ok: boolean; error?: string; recorder?: RecorderStatus };
+  if (!res.ok || !data.ok || !data.recorder) {
+    throw new Error(data.error || '更新自动录制设置失败');
+  }
+  return data.recorder;
 }
 
 export async function triggerLocalRescan(baseUrl: string): Promise<AutoDetectSnapshot> {

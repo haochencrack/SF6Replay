@@ -5,6 +5,7 @@
 ## 核心功能
 
 - **真实录像同步复盘**：拖入或自动配对 OBS / Steam / ShadowPlay 录制的 `.mp4 / .webm / .mov`，支持 `±1F` 逐帧步进、A-B 循环慢放、画面画笔/箭头/圆圈标注（Telestrator）、一键对齐失误帧与失误自动暂停。
+- **全自动回放联动录制（零点击）**：配合 REFramework 离线导出脚本的 `recorder_signal.json` 信号（仅 Replay 模式生效，动态解析 `gBattle.Setting.TeamData` 自动识别全 30 角色），本地服务自动调用 **OBS WebSocket**（优先）或 **FFmpeg 硬件编码（NVENC）** 开录、停录并自动完成 JSON 与 `.mp4` 配对。
 - **自动路径识别与配对**：本地 `npm run dev` 自动扫描 Steam `Street Fighter 6`、REFramework 回放目录及系统 `Videos` / `Captures` / `gamerecordings`；静态托管下可配合本机扫描桥 `npm run bridge` 或直接通过浏览器绑定目录递归监听。
 - **帧陷阱 / 伪连 / 确反 / 防空 / DI 分析**：自动标注失误帧与 60FPS Frame Meter，给出实用确反与应对路线（`OD升龙`、`抢 4F`、`PP`、`绿冲`、`反DI`、`延迟拆投` 等）及 1800+ MR 实战选择分布。
 - **全 30 角色经典 6 键最大伤确反**：结合确反那一帧的有利帧数、间距、版中/版边、斗气格数与烧干状态、SA/CA 气槽与对手剩余血量，自动给出可斩杀省资源最优解、满资源最大伤和无资源保底连，并用经典 6 键彩色图标直观标出按键。

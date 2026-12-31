@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { WatcherState } from '../storage/folderWatcher';
-import type { AutoDetectSnapshot } from '../storage/localAutoImport';
+import type { AutoDetectSnapshot, RecorderStatus } from '../storage/localAutoImport';
 
 interface AutoImportDrawerProps {
   open: boolean;
@@ -26,6 +26,10 @@ interface AutoImportDrawerProps {
   onBindBrowserFolder: () => void;
   onReconnectBrowserFolder: () => void;
   onDisconnectBrowserFolder: () => void;
+  onUpdateRecorder?: (patch: {
+    enabled?: boolean;
+    preferredBackend?: 'auto' | 'obs' | 'ffmpeg';
+  }) => void;
 }
 
 export function AutoImportDrawer({
@@ -42,6 +46,7 @@ export function AutoImportDrawer({
   onBindBrowserFolder,
   onReconnectBrowserFolder,
   onDisconnectBrowserFolder,
+  onUpdateRecorder,
 }: AutoImportDrawerProps) {
   const [customInput, setCustomInput] = useState('');
 
@@ -82,6 +87,93 @@ export function AutoImportDrawer({
         </div>
 
         <div className="flex-1 space-y-6 overflow-y-auto p-5">
+          {/* Section 0: Full-Auto Video Recorder (OBS / FFmpeg) */}
+          {autoSnapshot?.connected && autoSnapshot.recorder && (() => {
+            const rec: RecorderStatus = autoSnapshot.recorder;
+            const backendLabel = rec.isRecording
+              ? `录制中 · ${rec.activeBackend === 'obs' ? 'OBS' : 'FFmpeg'}`
+              : !rec.enabled
+              ? '已关闭'
+              : rec.obsWsEnabled && rec.preferredBackend !== 'ffmpeg'
+              ? '就绪 · OBS WebSocket'
+              : rec.ffmpegAvailable
+              ? `就绪 · FFmpeg${rec.nvencAvailable ? ' (NVENC)' : ''}`
+              : '未检测到录制工具';
+
+            return (
+              <section className="space-y-2.5 border border-[#16181F] bg-[#FCFBF8] p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-black text-[#111318]">
+                      回放视频自动联动录制
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 text-[10px] font-bold text-white ${
+                        rec.isRecording
+                          ? 'bg-[#C62828]'
+                          : rec.enabled && (rec.ffmpegAvailable || rec.obsWsEnabled)
+                          ? 'bg-[#1D7A52]'
+                          : 'bg-[#767B8A]'
+                      }`}
+                    >
+                      {backendLabel}
+                    </span>
+                  </div>
+                  {onUpdateRecorder && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateRecorder({ enabled: !rec.enabled })}
+                      className={`px-2.5 py-1 text-[10px] font-bold ${
+                        rec.enabled
+                          ? 'border border-[#16181F] bg-[#EAE5DA] text-[#111318] hover:bg-[#111318] hover:text-white'
+                          : 'bg-[#1D7A52] text-white hover:bg-[#15603F]'
+                      }`}
+                    >
+                      {rec.enabled ? '停用自动录制' : '开启自动录制'}
+                    </button>
+                  )}
+                </div>
+
+                <p className="text-[11px] leading-relaxed text-[#4E5361]">
+                  游戏里播放回放（Replay）时自动开始录帧与录视频，播完自动停录并配对入库，无需手动按{' '}
+                  <code className="telemetry-mono bg-[#EAE5DA] px-1">Insert</code> 或录屏热键。
+                </p>
+
+                {onUpdateRecorder && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span className="font-bold text-[#4E5361]">录制后端：</span>
+                    {(['auto', 'obs', 'ffmpeg'] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => onUpdateRecorder({ preferredBackend: mode })}
+                        className={`px-2 py-0.5 font-bold ${
+                          rec.preferredBackend === mode
+                            ? 'bg-[#162246] text-white'
+                            : 'border border-[#B5AE9E] bg-[#F4F1EA] text-[#111318] hover:border-[#111318]'
+                        }`}
+                      >
+                        {mode === 'auto' ? '自动 (OBS优先)' : mode === 'obs' ? 'OBS' : 'FFmpeg'}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="telemetry-mono truncate text-[10px] text-[#767B8A]" title={rec.outputDir}>
+                  输出目录：{rec.outputDir}
+                </div>
+                {rec.lastRecordedFile && (
+                  <div className="telemetry-mono text-[10px] font-bold text-[#1D7A52]">
+                    最近自动录制：{rec.lastRecordedFile}
+                  </div>
+                )}
+                {rec.lastError && (
+                  <div className="text-[10px] font-bold text-[#C62828]">{rec.lastError}</div>
+                )}
+              </section>
+            );
+          })()}
+
           {/* Section 1: Automatic Windows Path Scanner */}
           <section className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#111318] pb-1.5">
