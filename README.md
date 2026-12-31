@@ -16,7 +16,8 @@
 
 ## 本地运行与构建
 
-> Windows PowerShell 若阻止 `npm.ps1`，请改用 `npm.cmd`。
+> **Windows 快捷方式**：直接双击根目录的 **`启动SF6Replay.bat`** 即可自动安装依赖（首次）、启动本地服务并打开浏览器 `http://localhost:5173/`。
+> 若手动在 Windows PowerShell 运行命令且阻止 `npm.ps1`，请改用 `npm.cmd`。
 
 ```bash
 npm install
