@@ -1,7 +1,8 @@
--- SF6Replay - Offline Replay Exporter + Live Telemetry (REFramework Lua)
+-- SF6Replay - Offline Replay Exporter (REFramework Lua)
 -- Schema Version: 1.0 (Compatible with SF6Replay Web App)
--- Uses SF6's real gBattle RE Engine layout (Player.mcPlayer, Team.mcTeam, sfix).
+-- Uses SF6's real gBattle RE Engine layout (Player.mcPlayer, Team.mcTeam, Round, Game, sfix).
 -- Safety: STRICTLY FOR OFFLINE REPLAY / LOCAL REVIEW. REFramework auto-disables Lua online.
+-- Default: auto_record = false so menus/demos/training are NEVER recorded silently.
 -- Install: <SF6>/reframework/autorun/sf6_replay_exporter.lua
 -- Output : <SF6>/reframework/data/sf6_replay_lab/replays/replay_<timestamp>.json
 
@@ -28,17 +29,18 @@ local CHAR_ID_MAP = {
 
 local gBattleCache = nil
 local state = {
-    auto_record = true,
-    show_hud = false,
+    auto_record = false, -- OFF by default so title demos/training are NOT recorded accidentally
     recording = false,
-    battle_live = false,
-    was_live = false,
+    combat_live = false,
+    was_combat = false,
     match_id = nil,
     player_side = 1,
     p1_char_idx = 1, -- 1 = ryu
     p2_char_idx = 2, -- 2 = ken
-    auto_char_detected = false,
+    raw_p1_cid = nil,
+    raw_p2_cid = nil,
     current_round = 1,
+    last_round_no = nil,
     rounds = {},
     frames = {},
     prev_p1_hp = 10000,
@@ -47,12 +49,12 @@ local state = {
     prev_p2_guard = 0,
     prev_p1_dmg = 0,
     prev_p2_dmg = 0,
-    last_status = "Waiting for Replay / Match...",
+    last_status = "Ready. Open a Replay and click Start Recording (or enable Auto-Record).",
     last_export = "None",
     live_p1_summary = "-",
     live_p2_summary = "-",
     total_frames_recorded = 0,
-    cooldown_frames = 0,
+    idle_exit_ticks = 0,
 }
 
 local function safe_field(obj, name)
@@ -78,48 +80,89 @@ local function round2(n)
     return math.floor((n or 0) * 100 + 0.5) / 100
 end
 
+local function roster_index_of(name)
+    for i, v in ipairs(ROSTER) do
+        if v == name then return i end
+    end
+    return nil
+end
+
 local function get_battle_refs()
     if gBattleCache == nil then
         local ok, gb = pcall(function() return sdk.find_type_definition("gBattle") end)
         if ok and gb then gBattleCache = gb end
     end
-    if gBattleCache == nil then return nil, nil, nil, nil end
+    if gBattleCache == nil then return nil, nil, nil, nil, nil, nil end
 
-    local sPlayer, cPlayer, sTeam, cTeam = nil, nil, nil, nil
+    local sPlayer, cPlayer, sTeam, cTeam, sRound, sGame = nil, nil, nil, nil, nil, nil
     pcall(function() sPlayer = gBattleCache:get_field("Player"):get_data(nil) end)
     pcall(function() sTeam = gBattleCache:get_field("Team"):get_data(nil) end)
+    pcall(function() sRound = gBattleCache:get_field("Round"):get_data(nil) end)
+    pcall(function() sGame = gBattleCache:get_field("Game"):get_data(nil) end)
     if sPlayer then cPlayer = safe_field(sPlayer, "mcPlayer") end
     if sTeam then cTeam = safe_field(sTeam, "mcTeam") end
-    return sPlayer, cPlayer, sTeam, cTeam
+    return sPlayer, cPlayer, sTeam, cTeam, sRound, sGame
 end
 
-local function is_battle_active(sPlayer, cPlayer)
-    if not sPlayer or not cPlayer then return false end
+-- Real SF6 combat check: both fighters have valid health cap (heal_new > 0).
+-- Excludes menus, character select, and loading screens cleanly.
+local function is_combat_active(cPlayer)
+    if not cPlayer then return false end
     local ok, active = pcall(function()
-        local bit = sPlayer.prev_no_push_bit
-        if bit == nil or bit == 0 then return false end
-        return cPlayer[0] ~= nil and cPlayer[1] ~= nil
+        local p0 = cPlayer[0]
+        local p1 = cPlayer[1]
+        if not p0 or not p1 then return false end
+        local cap0 = p0.heal_new
+        local cap1 = p1.heal_new
+        return (cap0 ~= nil and cap0 > 0) and (cap1 ~= nil and cap1 > 0)
     end)
     return ok and active == true
 end
 
-local function try_detect_char(player_obj, fallback_idx)
-    if not player_obj then return fallback_idx, false end
-    for _, fname in ipairs({ "fighter_id", "CharaID", "chara_id", "mCharaID", "mFighterID" }) do
+local function try_detect_char_id(player_obj, team_obj, slot_idx)
+    local raw = nil
+    local candidates = { "CharaID", "chara_id", "FighterId", "fighter_id", "mCharaID", "mFighterID" }
+    for _, fname in ipairs(candidates) do
         local v = safe_field(player_obj, fname)
-        if type(v) == "number" and CHAR_ID_MAP[v] then
-            local target = CHAR_ID_MAP[v]
-            for i, name in ipairs(ROSTER) do
-                if name == target then
-                    return i, true
-                end
+        if type(v) == "number" and v > 0 then
+            raw = v
+            break
+        end
+    end
+    if raw == nil and team_obj ~= nil then
+        for _, fname in ipairs(candidates) do
+            local v = safe_field(team_obj, fname)
+            if type(v) == "number" and v > 0 then
+                raw = v
+                break
             end
         end
     end
-    return fallback_idx, false
+    -- Try gBattle.Setting / gBattle.Info if still nil
+    if raw == nil and gBattleCache ~= nil then
+        pcall(function()
+            local info = gBattleCache:get_field("Info"):get_data(nil)
+            local ps = info and (safe_field(info, "Players") or safe_field(info, "mPlayerInfo"))
+            local entry = ps and ps[slot_idx]
+            if entry then
+                for _, fname in ipairs(candidates) do
+                    local v = safe_field(entry, fname)
+                    if type(v) == "number" and v > 0 then
+                        raw = v
+                        break
+                    end
+                end
+            end
+        end)
+    end
+
+    if raw ~= nil and CHAR_ID_MAP[raw] then
+        return roster_index_of(CHAR_ID_MAP[raw]), raw
+    end
+    return nil, raw
 end
 
-local function read_fighter(player_obj, team_obj, prev_hp, prev_guard, prev_dmg)
+local function read_fighter(player_obj, team_obj, prev_guard, prev_dmg)
     local f = {
         x = 0.0,
         y = 0.0,
@@ -142,8 +185,8 @@ local function read_fighter(player_obj, team_obj, prev_hp, prev_guard, prev_dmg)
 
     local guard_time = 0
     local damage_time = 0
-    local end_frame = 0
     local cur_frame = 0
+    local end_frame = 0
     local margin_frame = 0
 
     pcall(function()
@@ -170,8 +213,9 @@ local function read_fighter(player_obj, team_obj, prev_hp, prev_guard, prev_dmg)
 
         local pos = safe_field(player_obj, "pos")
         if pos then
-            f.x = round2(sfix_num(safe_field(pos, "x"), 0))
-            f.y = round2(sfix_num(safe_field(pos, "y"), 0))
+            -- SF6 gBattle coordinates are in cm (-765..+765); convert to meters (-7.65..+7.65)
+            f.x = round2(sfix_num(safe_field(pos, "x"), 0) / 100.0)
+            f.y = round2(sfix_num(safe_field(pos, "y"), 0) / 100.0)
         end
 
         guard_time = math.floor(safe_field(player_obj, "guard_time") or 0)
@@ -183,34 +227,30 @@ local function read_fighter(player_obj, team_obj, prev_hp, prev_guard, prev_dmg)
             local part = safe_field(act_param, "ActionPart")
             if part then eng = safe_field(part, "_Engine") end
         end
-
         if eng then
             f.actionId = math.floor(eng:get_ActionID() or 0)
             cur_frame = math.floor(sfix_num(eng:get_ActionFrame(), 0))
             end_frame = math.floor(sfix_num(eng:get_ActionFrameNum(), 0))
             margin_frame = math.floor(sfix_num(eng:get_MarginFrame(), 0))
             f.moveFrame = cur_frame
-            if end_frame > cur_frame then
-                f.recoveryLeft = end_frame - cur_frame
+            -- Prefer IASA (margin_frame) over total end_frame to avoid inflated frame advantage
+            local target_end = (margin_frame > 0 and margin_frame > cur_frame) and margin_frame or end_frame
+            if target_end > cur_frame then
+                f.recoveryLeft = math.min(45, target_end - cur_frame)
             end
         end
     end)
 
-    -- Classify fighter state from real engine values
     if damage_time > 0 then
         f.state = "hitstun"
         f.stunLeft = damage_time
         f.moveName = "Hitstun"
-        if prev_dmg == 0 then
-            f.hitResult = "hit"
-        end
+        if prev_dmg == 0 then f.hitResult = "hit" end
     elseif guard_time > 0 then
         f.state = "blockstun"
         f.stunLeft = guard_time
         f.moveName = "Block"
-        if prev_guard == 0 then
-            f.hitResult = "block"
-        end
+        if prev_guard == 0 then f.hitResult = "block" end
     elseif f.y > 0.12 then
         f.state = "jump"
         f.moveName = f.actionId > 0 and ("Jump #" .. tostring(f.actionId)) or "Jump"
@@ -235,7 +275,7 @@ local function read_fighter(player_obj, team_obj, prev_hp, prev_guard, prev_dmg)
 end
 
 local function flush_round(winner_hint)
-    if #state.frames < 10 then
+    if #state.frames < 15 then
         state.frames = {}
         return
     end
@@ -256,7 +296,7 @@ end
 local function export_json()
     flush_round(nil)
     if #state.rounds == 0 then
-        state.last_status = "No frames to export yet."
+        state.last_status = "No frames recorded yet."
         state.recording = false
         return
     end
@@ -280,100 +320,114 @@ local function export_json()
     }
 
     local filename = EXPORT_DIR .. "replay_" .. os.date("%Y%m%d_%H%M%S") .. ".json"
-    local ok, err = pcall(function()
-        local encoded = json.dump_string(payload)
-        fs.write(filename, encoded)
-    end)
+    local ok = false
+    local err_msg = nil
+
+    if json and json.dump_file then
+        local ok_df, res = pcall(function() return json.dump_file(filename, payload) end)
+        if ok_df and res then ok = true end
+    end
+    if not ok then
+        local ok_wr, err = pcall(function()
+            fs.write(filename, json.dump_string(payload))
+        end)
+        ok = ok_wr
+        err_msg = err
+    end
 
     if ok then
         state.last_export = filename
         state.last_status = "EXPORTED: reframework/data/" .. filename
     else
-        state.last_status = "EXPORT ERROR: " .. tostring(err)
+        state.last_status = "EXPORT ERROR: " .. tostring(err_msg)
     end
 
     state.recording = false
     state.rounds = {}
     state.frames = {}
     state.current_round = 1
+    state.last_round_no = nil
     state.total_frames_recorded = 0
-    state.auto_char_detected = false
+    state.idle_exit_ticks = 0
     state.match_id = nil
 end
 
-local function start_new_recording(cPlayer)
+local function start_new_recording(cPlayer, cTeam)
     state.recording = true
     state.current_round = 1
+    state.last_round_no = nil
     state.rounds = {}
     state.frames = {}
     state.total_frames_recorded = 0
+    state.idle_exit_ticks = 0
     state.prev_p1_guard = 0
     state.prev_p2_guard = 0
     state.prev_p1_dmg = 0
     state.prev_p2_dmg = 0
     state.match_id = "sf6-" .. os.date("%Y%m%d-%H%M%S")
+
     if cPlayer then
-        local p1_idx, ok1 = try_detect_char(cPlayer[0], state.p1_char_idx)
-        local p2_idx, ok2 = try_detect_char(cPlayer[1], state.p2_char_idx)
-        if ok1 then state.p1_char_idx = p1_idx end
-        if ok2 then state.p2_char_idx = p2_idx end
-        state.auto_char_detected = (ok1 and ok2)
+        local p0, p1 = nil, nil
+        local t0, t1 = nil, nil
+        pcall(function() p0 = cPlayer[0]; p1 = cPlayer[1] end)
+        if cTeam then pcall(function() t0 = cTeam[0]; t1 = cTeam[1] end) end
+        local idx1, raw1 = try_detect_char_id(p0, t0, 0)
+        local idx2, raw2 = try_detect_char_id(p1, t1, 1)
+        state.raw_p1_cid = raw1
+        state.raw_p2_cid = raw2
+        if idx1 then state.p1_char_idx = idx1 end
+        if idx2 then state.p2_char_idx = idx2 end
     end
     state.last_status = "Recording... (" .. state.match_id .. ")"
 end
 
 re.on_pre_application_entry("UpdateBehavior", function()
-    local sPlayer, cPlayer, sTeam, cTeam = get_battle_refs()
-    local live = is_battle_active(sPlayer, cPlayer)
-    state.battle_live = live
+    local _, cPlayer, _, cTeam, sRound = get_battle_refs()
+    local live = is_combat_active(cPlayer)
+    state.combat_live = live
 
     if live then
+        state.idle_exit_ticks = 0
         local p1_obj, p2_obj, t1_obj, t2_obj = nil, nil, nil, nil
-        pcall(function() p1_obj = cPlayer[0] end)
-        pcall(function() p2_obj = cPlayer[1] end)
-        if cTeam then
-            pcall(function() t1_obj = cTeam[0] end)
-            pcall(function() t2_obj = cTeam[1] end)
-        end
+        pcall(function() p1_obj = cPlayer[0]; p2_obj = cPlayer[1] end)
+        if cTeam then pcall(function() t1_obj = cTeam[0]; t2_obj = cTeam[1] end) end
 
-        local p1, g1, d1 = read_fighter(p1_obj, t1_obj, state.prev_p1_hp, state.prev_p1_guard, state.prev_p1_dmg)
-        local p2, g2, d2 = read_fighter(p2_obj, t2_obj, state.prev_p2_hp, state.prev_p2_guard, state.prev_p2_dmg)
+        local p1, g1, d1 = read_fighter(p1_obj, t1_obj, state.prev_p1_guard, state.prev_p1_dmg)
+        local p2, g2, d2 = read_fighter(p2_obj, t2_obj, state.prev_p2_guard, state.prev_p2_dmg)
 
-        -- Compute frame advantage on block / hit
+        -- Compute clamped realistic frame advantage on block
         if p1.hitResult == "block" and p2.recoveryLeft > 0 then
-            p1.frameAdv = p2.recoveryLeft - g1
-            p2.frameAdv = -p1.frameAdv
+            local adv = math.max(-25, math.min(25, p2.recoveryLeft - g1))
+            p1.frameAdv = adv
+            p2.frameAdv = -adv
         end
         if p2.hitResult == "block" and p1.recoveryLeft > 0 then
-            p2.frameAdv = p1.recoveryLeft - g2
-            p1.frameAdv = -p2.frameAdv
+            local adv = math.max(-25, math.min(25, p1.recoveryLeft - g2))
+            p2.frameAdv = adv
+            p1.frameAdv = -adv
         end
 
         state.live_p1_summary = string.format(
-            "HP %d | DR %d | SA %d | X %.2f | Act %d | G %d H %d",
+            "HP %d | DR %d | SA %d | X %.2fm | Act %d | G %d H %d",
             p1.hp, p1.drive, p1.superMeter, p1.x, p1.actionId, g1, d1
         )
         state.live_p2_summary = string.format(
-            "HP %d | DR %d | SA %d | X %.2f | Act %d | G %d H %d",
+            "HP %d | DR %d | SA %d | X %.2fm | Act %d | G %d H %d",
             p2.hp, p2.drive, p2.superMeter, p2.x, p2.actionId, g2, d2
         )
 
-        if state.auto_record and not state.was_live and not state.recording then
-            start_new_recording(cPlayer)
+        if state.auto_record and not state.was_combat and not state.recording then
+            start_new_recording(cPlayer, cTeam)
         end
 
         if state.recording then
-            -- Auto-detect round transition when HP resets to near full after a KO / damage
-            if state.cooldown_frames > 0 then
-                state.cooldown_frames = state.cooldown_frames - 1
-            elseif #state.frames > 90 then
-                local hp_dropped = (state.prev_p1_hp < 4000 or state.prev_p2_hp < 4000)
-                local hp_reset = (p1.hp >= 9500 and p2.hp >= 9500)
-                if hp_dropped and hp_reset then
+            local round_no = sRound and safe_field(sRound, "RoundNo") or nil
+            if type(round_no) == "number" and round_no > 0 then
+                if state.last_round_no ~= nil and round_no ~= state.last_round_no and #state.frames > 30 then
                     local w = (state.prev_p1_hp >= state.prev_p2_hp) and 1 or 2
                     flush_round(w)
-                    state.cooldown_frames = 60
                 end
+                state.last_round_no = round_no
             end
 
             table.insert(state.frames, {
@@ -390,18 +444,22 @@ re.on_pre_application_entry("UpdateBehavior", function()
         state.prev_p2_guard = g2
         state.prev_p1_dmg = d1
         state.prev_p2_dmg = d2
-    elseif state.was_live and state.recording and state.auto_record then
-        export_json()
+    elseif state.recording then
+        -- Grace period (~120 ticks) so round-end cutscenes don't prematurely end the match
+        state.idle_exit_ticks = state.idle_exit_ticks + 1
+        if state.auto_record and state.idle_exit_ticks > 120 then
+            export_json()
+        end
     end
 
-    state.was_live = live
+    state.was_combat = live
 end)
 
 re.on_draw_ui(function()
     if imgui.tree_node("SF6Replay - Exporter") then
         imgui.text_colored(
-            "Battle Active: " .. (state.battle_live and "YES (Reading gBattle)" or "NO (Enter a Replay)"),
-            state.battle_live and 0xFF50FA7B or 0xFFFFB86C
+            "Combat Active: " .. (state.combat_live and "YES (In Match/Replay)" or "NO (Menu / Idle)"),
+            state.combat_live and 0xFF50FA7B or 0xFFFFB86C
         )
         imgui.text("Status: " .. state.last_status)
         imgui.text("Last Export: " .. state.last_export)
@@ -409,9 +467,12 @@ re.on_draw_ui(function()
 
         imgui.text("P1: " .. state.live_p1_summary)
         imgui.text("P2: " .. state.live_p2_summary)
+        if state.raw_p1_cid or state.raw_p2_cid then
+            imgui.text(string.format("Detected Raw CharID -> P1: %s | P2: %s", tostring(state.raw_p1_cid), tostring(state.raw_p2_cid)))
+        end
         imgui.separator()
 
-        local ca, va = imgui.checkbox("Auto-Record & Auto-Export when Replay ends", state.auto_record)
+        local ca, va = imgui.checkbox("Auto-Record (OFF by default to skip demos/training)", state.auto_record)
         if ca then state.auto_record = va end
 
         local cs, vs = imgui.slider_int("My Side (1=P1, 2=P2)", state.player_side, 1, 2)
@@ -433,8 +494,8 @@ re.on_draw_ui(function()
 
         if not state.recording then
             if imgui.button("Start Recording Now") then
-                local _, cPlayer = get_battle_refs()
-                start_new_recording(cPlayer)
+                local _, cPlayer, _, cTeam = get_battle_refs()
+                start_new_recording(cPlayer, cTeam)
             end
         else
             if imgui.button("Stop & Export JSON Now") then

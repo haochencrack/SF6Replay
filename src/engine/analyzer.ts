@@ -20,8 +20,20 @@ function getFighter(snap: FrameSnapshot, side: 1 | 2): FighterFrameState {
   return side === 1 ? snap.p1 : snap.p2;
 }
 
+function coordScale(snap: FrameSnapshot): number {
+  const p1x = Math.abs(snap.p1.x);
+  const p2x = Math.abs(snap.p2.x);
+  const p1y = Math.abs(snap.p1.y);
+  const p2y = Math.abs(snap.p2.y);
+  if (p1x > 15 || p2x > 15 || Math.abs(snap.p1.x - snap.p2.x) > 15 || p1y > 10 || p2y > 10) {
+    return 0.01;
+  }
+  return 1;
+}
+
 function getDistance(snap: FrameSnapshot): number {
-  return Number(Math.abs(snap.p1.x - snap.p2.x).toFixed(2));
+  const scale = coordScale(snap);
+  return Number((Math.abs(snap.p1.x - snap.p2.x) * scale).toFixed(2));
 }
 
 export function formatTimeLabel(roundNumber: number, frame: number): string {
@@ -78,7 +90,8 @@ function buildPunishContext(
 ): PunishSituationContext {
   const me = getFighter(snap, meSide);
   const opp = getFighter(snap, oppSide);
-  const inCorner = Math.abs(opp.x) >= 5.2;
+  const scale = coordScale(snap);
+  const inCorner = Math.abs(opp.x * scale) >= 5.2;
   let driveBars = 0;
   if (!me.burnout) {
     driveBars = Math.min(6, Math.max(0, Math.floor(me.drive / 10000)));
@@ -449,7 +462,7 @@ export function analyzeReplay(
       // 4) Anti-Air Miss (airborne jump-in hits grounded player who had >= 14 actionable frames)
       if (
         (me.hitResult === 'hit' || me.hitResult === 'counter') &&
-        opp.y > 0.25 &&
+        opp.y * coordScale(snap) > 0.25 &&
         distance <= 2.6 &&
         jumpStartIdx >= 0 &&
         i - jumpStartIdx >= 14 &&

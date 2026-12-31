@@ -95,8 +95,17 @@ export function LiveCoachPanel({
       ? currentSnap.p2
       : currentSnap.p1
     : null;
+  const coordScale = currentSnap
+    ? Math.abs(currentSnap.p1.x) > 15 ||
+      Math.abs(currentSnap.p2.x) > 15 ||
+      Math.abs(currentSnap.p1.x - currentSnap.p2.x) > 15 ||
+      Math.abs(currentSnap.p1.y) > 10 ||
+      Math.abs(currentSnap.p2.y) > 10
+      ? 0.01
+      : 1
+    : 1;
   const liveDist = currentSnap
-    ? Math.abs(currentSnap.p1.x - currentSnap.p2.x).toFixed(2)
+    ? (Math.abs(currentSnap.p1.x - currentSnap.p2.x) * coordScale).toFixed(2)
     : '0.00';
 
   const masterData = displayEvent
@@ -131,7 +140,7 @@ export function LiveCoachPanel({
         playerCharId,
         frameAdv: adv,
         distanceMeters: displayEvent.distanceMeters,
-        inCorner: Math.abs(liveOpp.x) >= 5.2,
+        inCorner: Math.abs(liveOpp.x * coordScale) >= 5.2,
         driveBars,
         burnout: liveMe.burnout,
         superStocks,

@@ -231,8 +231,17 @@ export function ReplayTheater({
 
   const inspectedSnap =
     hoveredIdx !== null && meterWindow[hoveredIdx] ? meterWindow[hoveredIdx] : currentSnap;
+  const activeCoordScale = inspectedSnap
+    ? Math.abs(inspectedSnap.p1.x) > 15 ||
+      Math.abs(inspectedSnap.p2.x) > 15 ||
+      Math.abs(inspectedSnap.p1.x - inspectedSnap.p2.x) > 15 ||
+      Math.abs(inspectedSnap.p1.y) > 10 ||
+      Math.abs(inspectedSnap.p2.y) > 10
+      ? 0.01
+      : 1
+    : 1;
   const activeDist = inspectedSnap
-    ? Math.abs(inspectedSnap.p1.x - inspectedSnap.p2.x).toFixed(2)
+    ? (Math.abs(inspectedSnap.p1.x - inspectedSnap.p2.x) * activeCoordScale).toFixed(2)
     : '0.00';
 
   const frameToPct = (frameNum: number) => {
