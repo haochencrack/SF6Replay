@@ -83,6 +83,20 @@ export type AnalysisEventType =
 
 export type EventSeverity = 'critical' | 'warning' | 'info';
 
+export interface PunishSituationContext {
+  playerCharId: string;
+  frameAdv: number;
+  distanceMeters: number;
+  inCorner: boolean;
+  driveBars: number; // 0-6 (0 when burned out)
+  burnout: boolean;
+  superStocks: 0 | 1 | 2 | 3;
+  isCA: boolean;
+  playerHp: number;
+  opponentHp: number;
+  actualDamage?: number;
+}
+
 export interface AnalysisEvent {
   id: string;
   roundNumber: number;
@@ -103,6 +117,7 @@ export interface AnalysisEvent {
   missedDamageEstimate?: number;
   deterministicAdvice: string;
   counterplayKey: string;
+  punishContext?: PunishSituationContext;
   /** Optional local frame window embedded when loaded from a compact share link */
   localFrames?: FrameSnapshot[];
 }

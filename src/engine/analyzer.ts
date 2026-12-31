@@ -1,4 +1,5 @@
 import { getCharacter } from '../data/characters';
+import { resolveOptimalPunish } from './punishOptimizer';
 import type {
   AnalysisEvent,
   DamageByCategory,
@@ -6,6 +7,7 @@ import type {
   FrameSnapshot,
   MatchAnalysis,
   MatchStats,
+  PunishSituationContext,
   ReplayRecord,
   RoundSummary,
 } from '../types/replay';
@@ -65,11 +67,42 @@ function playerButtonName(punish4F: string): string {
   return punish4F.split(' ')[0] || '4F';
 }
 
-function estimateMissedDamage(frameAdv: number): number {
-  if (frameAdv >= 12) return 3200;
-  if (frameAdv >= 8) return 2600;
-  if (frameAdv >= 6) return 2100;
-  return 1400;
+function buildPunishContext(
+  snap: FrameSnapshot,
+  meSide: 1 | 2,
+  oppSide: 1 | 2,
+  playerCharId: string,
+  frameAdv: number,
+  distanceMeters: number,
+  actualDamage?: number
+): PunishSituationContext {
+  const me = getFighter(snap, meSide);
+  const opp = getFighter(snap, oppSide);
+  const inCorner = Math.abs(opp.x) >= 5.2;
+  let driveBars = 0;
+  if (!me.burnout) {
+    driveBars = Math.min(6, Math.max(0, Math.floor(me.drive / 10000)));
+    if (driveBars === 0 && me.drive > 0) driveBars = 1;
+  }
+  const superStocks = Math.min(
+    3,
+    Math.max(0, Math.floor(me.superMeter / 10000))
+  ) as 0 | 1 | 2 | 3;
+  const isCA = superStocks === 3 && me.hp <= Math.floor(me.maxHp * 0.25);
+
+  return {
+    playerCharId,
+    frameAdv,
+    distanceMeters,
+    inCorner,
+    driveBars,
+    burnout: me.burnout,
+    superStocks,
+    isCA,
+    playerHp: me.hp,
+    opponentHp: opp.hp,
+    ...(actualDamage !== undefined ? { actualDamage } : {}),
+  };
 }
 
 export function analyzeReplay(
@@ -265,6 +298,14 @@ export function analyzeReplay(
           }
           if (!pressed && lastGuardedMove) {
             const seq = `${lastGuardedMove} → ${opp.moveName}`;
+            const punishContext = buildPunishContext(
+              snap,
+              meSide,
+              oppSide,
+              playerCharId,
+              gap,
+              distance
+            );
             stats.fakeGapsMissed++;
             roundEventCount++;
             lastFakeGapIdx = i;
@@ -288,6 +329,7 @@ export function analyzeReplay(
               damageTaken: 0,
               deterministicAdvice: `≥4F 伪连直接抢 ${playerButtonName(playerChar.punish4F)} 打断，节奏固定可抓 PP 反打。`,
               counterplayKey: seq,
+              punishContext,
             });
           }
         }
@@ -329,7 +371,16 @@ export function analyzeReplay(
         }
 
         if (!foundPc) {
-          const missedEst = estimateMissedDamage(adv);
+          const punishContext = buildPunishContext(
+            frames[i - 1],
+            meSide,
+            oppSide,
+            playerCharId,
+            adv,
+            distance
+          );
+          const opt = resolveOptimalPunish(punishContext);
+          const missedEst = opt.recommended.effectiveDamage;
           stats.missedPunishes++;
           damageByCategory.missedPunishOpportunity += missedEst;
           roundEventCount++;
@@ -353,9 +404,20 @@ export function analyzeReplay(
             missedDamageEstimate: missedEst,
             deterministicAdvice: `${playerChar.nameZh} +${adv}F 确反路线：${recommendPunishText(playerCharId, adv)}。`,
             counterplayKey: punishMove,
+            punishContext,
           });
         } else if (adv >= 8 && pcDamage > 0 && pcDamage < 1100 && distance <= CLOSE_HEAVY_REACH) {
-          const missedEst = Math.max(0, 3400 - pcDamage);
+          const punishContext = buildPunishContext(
+            frames[i - 1],
+            meSide,
+            oppSide,
+            playerCharId,
+            adv,
+            distance,
+            pcDamage
+          );
+          const opt = resolveOptimalPunish(punishContext);
+          const missedEst = opt.extraDamage;
           stats.suboptimalPunishes++;
           damageByCategory.missedPunishOpportunity += missedEst;
           roundEventCount++;
@@ -379,6 +441,7 @@ export function analyzeReplay(
             missedDamageEstimate: missedEst,
             deterministicAdvice: `大破绽 -${adv}F 直接上重攻击 PC 确反：${recommendPunishText(playerCharId, adv)}。`,
             counterplayKey: punishMove,
+            punishContext,
           });
         }
       }

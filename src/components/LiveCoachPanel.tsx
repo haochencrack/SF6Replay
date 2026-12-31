@@ -2,7 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { Play, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { getEventTypeMeta } from '../engine/analyzer';
 import { lookupMasterCounterplay } from '../engine/masterCounterplay';
-import type { AnalysisEvent, FrameNote, FrameSnapshot } from '../types/replay';
+import type {
+  AnalysisEvent,
+  FrameNote,
+  FrameSnapshot,
+  PunishSituationContext,
+} from '../types/replay';
+import { PunishComboStrip } from './PunishComboStrip';
 
 export type InspectorTab = 'solution' | 'log' | 'notes';
 
@@ -19,6 +25,7 @@ interface LiveCoachPanelProps {
   selectedEvent: AnalysisEvent | null;
   isPlaying: boolean;
   perspectiveSide: 1 | 2;
+  playerCharId: string;
   opponentCharId: string;
   p1Label: string;
   p2Label: string;
@@ -49,6 +56,7 @@ export function LiveCoachPanel({
   selectedEvent,
   isPlaying,
   perspectiveSide,
+  playerCharId,
   opponentCharId,
   p1Label,
   p2Label,
@@ -98,6 +106,42 @@ export function LiveCoachPanel({
         displayEvent.counterplayKey || displayEvent.opponentSequence || displayEvent.opponentMove
       )
     : null;
+
+  const punishContext: PunishSituationContext | null = (() => {
+    if (!displayEvent) return null;
+    if (displayEvent.punishContext) return displayEvent.punishContext;
+    if (
+      (displayEvent.type === 'missed_punish' ||
+        displayEvent.type === 'suboptimal_punish' ||
+        displayEvent.type === 'fake_blockstring_gap') &&
+      liveMe &&
+      liveOpp
+    ) {
+      const adv = displayEvent.frameAdvAtMoment ?? displayEvent.gapFrames ?? 4;
+      let driveBars = 0;
+      if (!liveMe.burnout) {
+        driveBars = Math.min(6, Math.max(0, Math.floor(liveMe.drive / 10000)));
+        if (driveBars === 0 && liveMe.drive > 0) driveBars = 1;
+      }
+      const superStocks = Math.min(
+        3,
+        Math.max(0, Math.floor(liveMe.superMeter / 10000))
+      ) as 0 | 1 | 2 | 3;
+      return {
+        playerCharId,
+        frameAdv: adv,
+        distanceMeters: displayEvent.distanceMeters,
+        inCorner: Math.abs(liveOpp.x) >= 5.2,
+        driveBars,
+        burnout: liveMe.burnout,
+        superStocks,
+        isCA: superStocks === 3 && liveMe.hp <= Math.floor(liveMe.maxHp * 0.25),
+        playerHp: liveMe.hp,
+        opponentHp: liveOpp.hp,
+      };
+    }
+    return null;
+  })();
 
   const submitNote = (e: React.FormEvent) => {
     e.preventDefault();
@@ -271,6 +315,8 @@ export function LiveCoachPanel({
                   {displayEvent.deterministicAdvice}
                 </p>
               </div>
+
+              {punishContext && <PunishComboStrip context={punishContext} />}
 
               <div className="border-t border-[#D5CFC2] pt-2.5">
                 <div className="flex items-baseline justify-between">

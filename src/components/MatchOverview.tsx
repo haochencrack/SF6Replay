@@ -770,6 +770,7 @@ export function MatchOverview({
             selectedEvent={selectedEvent}
             isPlaying={isPlaying}
             perspectiveSide={analysis.perspectiveSide}
+            playerCharId={analysis.playerCharId}
             opponentCharId={analysis.opponentCharId}
             p1Label={p1Char.nameZh}
             p2Label={p2Char.nameZh}
