@@ -1,56 +1,125 @@
--- SF6 Replay Lab - Offline Replay Exporter + Live Replay HUD (REFramework Lua)
--- Schema Version: 1.0 (Compatible with SF6 Replay Lab Web App)
--- Safety: STRICTLY OFFLINE REPLAY MODE ONLY. Automatically disabled during online matches.
+-- SF6Replay - Offline Replay Exporter + Live Telemetry (REFramework Lua)
+-- Schema Version: 1.0 (Compatible with SF6Replay Web App)
+-- Uses SF6's real gBattle RE Engine layout (Player.mcPlayer, Team.mcTeam, sfix).
+-- Safety: STRICTLY FOR OFFLINE REPLAY / LOCAL REVIEW. REFramework auto-disables Lua online.
 -- Install: <SF6>/reframework/autorun/sf6_replay_exporter.lua
 -- Output : <SF6>/reframework/data/sf6_replay_lab/replays/replay_<timestamp>.json
 
 local EXPORT_DIR = "sf6_replay_lab/replays/"
 local SCHEMA_VERSION = "1.0"
 
+local ROSTER = {
+    "ryu", "ken", "akuma", "cammy", "luke", "chunli", "guile", "juri",
+    "bison", "jp", "ed", "zangief", "rashid", "marisa", "deejay", "terry",
+    "mai", "jamie", "manon", "aki", "kimberly", "lily", "blanka", "ehonda",
+    "dhalsim", "elena", "sagat", "cviper", "alex", "ingrid",
+}
+
+local CHAR_ID_MAP = {
+    [1] = "ryu", [2] = "luke", [3] = "kimberly", [4] = "chunli",
+    [5] = "manon", [6] = "zangief", [7] = "jp", [8] = "dhalsim",
+    [9] = "cammy", [10] = "ken", [11] = "deejay", [12] = "lily",
+    [13] = "aki", [14] = "rashid", [15] = "blanka", [16] = "juri",
+    [17] = "marisa", [18] = "guile", [19] = "ed", [20] = "ehonda",
+    [21] = "jamie", [22] = "akuma", [23] = "bison", [24] = "terry",
+    [25] = "mai", [26] = "elena", [27] = "sagat", [28] = "cviper",
+    [29] = "alex", [30] = "ingrid",
+}
+
+local gBattleCache = nil
 local state = {
-    enabled = true,
-    show_hud = true,
-    in_replay = false,
+    auto_record = true,
+    show_hud = false,
     recording = false,
+    battle_live = false,
+    was_live = false,
     match_id = nil,
     player_side = 1,
+    p1_char_idx = 1, -- 1 = ryu
+    p2_char_idx = 2, -- 2 = ken
+    auto_char_detected = false,
     current_round = 1,
     rounds = {},
     frames = {},
-    last_export = "尚未导出",
-    last_hud_alert = "",
-    last_hud_color = 0xFFFFFFFF,
-    hud_timer = 0,
-    prev_p1_blockstun = false,
-    prev_p2_blockstun = false,
-    last_p1_block_end = -999,
-    last_p2_block_end = -999,
+    prev_p1_hp = 10000,
+    prev_p2_hp = 10000,
+    prev_p1_guard = 0,
+    prev_p2_guard = 0,
+    prev_p1_dmg = 0,
+    prev_p2_dmg = 0,
+    last_status = "Waiting for Replay / Match...",
+    last_export = "None",
+    live_p1_summary = "-",
+    live_p2_summary = "-",
+    total_frames_recorded = 0,
+    cooldown_frames = 0,
 }
 
-local function notify_hud(msg, color)
-    state.last_hud_alert = msg
-    state.last_hud_color = color or 0xFF38BDF8
-    state.hud_timer = 150 -- ~2.5s @ 60fps
+local function safe_field(obj, name)
+    if obj == nil then return nil end
+    local ok, val = pcall(function() return obj[name] end)
+    if ok then return val end
+    local ok2, val2 = pcall(function() return obj:get_field(name) end)
+    return ok2 and val2 or nil
 end
 
--- =====================================================================
--- PATCH-SPECIFIC ADAPTER (Verify fields using sf6_replay_probe.lua)
--- Replace the field lookups inside these helpers once you dump your
--- current SF6 patch offsets via sf6_replay_probe.lua.
--- =====================================================================
-local function is_replay_playback_active()
+local function sfix_num(val, fallback)
+    if val == nil then return fallback or 0 end
+    local ok, res = pcall(function()
+        if type(val) == "number" then return val end
+        if val.v ~= nil then return val.v / 65536.0 end
+        return tonumber(val:call("ToString()"))
+    end)
+    if ok and type(res) == "number" then return res end
+    return fallback or 0
+end
+
+local function round2(n)
+    return math.floor((n or 0) * 100 + 0.5) / 100
+end
+
+local function get_battle_refs()
+    if gBattleCache == nil then
+        local ok, gb = pcall(function() return sdk.find_type_definition("gBattle") end)
+        if ok and gb then gBattleCache = gb end
+    end
+    if gBattleCache == nil then return nil, nil, nil, nil end
+
+    local sPlayer, cPlayer, sTeam, cTeam = nil, nil, nil, nil
+    pcall(function() sPlayer = gBattleCache:get_field("Player"):get_data(nil) end)
+    pcall(function() sTeam = gBattleCache:get_field("Team"):get_data(nil) end)
+    if sPlayer then cPlayer = safe_field(sPlayer, "mcPlayer") end
+    if sTeam then cTeam = safe_field(sTeam, "mcTeam") end
+    return sPlayer, cPlayer, sTeam, cTeam
+end
+
+local function is_battle_active(sPlayer, cPlayer)
+    if not sPlayer or not cPlayer then return false end
     local ok, active = pcall(function()
-        local replay_ctrl = sdk.get_managed_singleton("app.battle.BattleReplayController")
-        if replay_ctrl ~= nil then
-            return true
-        end
-        return false
+        local bit = sPlayer.prev_no_push_bit
+        if bit == nil or bit == 0 then return false end
+        return cPlayer[0] ~= nil and cPlayer[1] ~= nil
     end)
     return ok and active == true
 end
 
-local function read_fighter_state(player_obj, frame_index)
-    -- Default safe template matching Web App Schema v1.0
+local function try_detect_char(player_obj, fallback_idx)
+    if not player_obj then return fallback_idx, false end
+    for _, fname in ipairs({ "fighter_id", "CharaID", "chara_id", "mCharaID", "mFighterID" }) do
+        local v = safe_field(player_obj, fname)
+        if type(v) == "number" and CHAR_ID_MAP[v] then
+            local target = CHAR_ID_MAP[v]
+            for i, name in ipairs(ROSTER) do
+                if name == target then
+                    return i, true
+                end
+            end
+        end
+    end
+    return fallback_idx, false
+end
+
+local function read_fighter(player_obj, team_obj, prev_hp, prev_guard, prev_dmg)
     local f = {
         x = 0.0,
         y = 0.0,
@@ -69,78 +138,144 @@ local function read_fighter_state(player_obj, frame_index)
         hitResult = "none",
         pressedButton = false,
     }
+    if not player_obj then return f, 0, 0 end
 
-    if player_obj == nil then
-        return f
+    local guard_time = 0
+    local damage_time = 0
+    local end_frame = 0
+    local cur_frame = 0
+    local margin_frame = 0
+
+    pcall(function()
+        local hp = safe_field(player_obj, "vital_new")
+        if type(hp) == "number" then f.hp = math.max(0, math.floor(hp)) end
+
+        local max_hp = safe_field(player_obj, "heal_new")
+        if type(max_hp) == "number" and max_hp >= f.hp and max_hp >= 9000 then
+            f.maxHp = math.floor(max_hp)
+        end
+
+        local drive = safe_field(player_obj, "focus_new")
+        if type(drive) == "number" then
+            f.drive = math.max(0, math.floor(drive))
+            f.burnout = (f.drive <= 0)
+        end
+
+        if team_obj then
+            local sa = safe_field(team_obj, "mSuperGauge")
+            if type(sa) == "number" then
+                f.superMeter = math.max(0, math.min(30000, math.floor(sa)))
+            end
+        end
+
+        local pos = safe_field(player_obj, "pos")
+        if pos then
+            f.x = round2(sfix_num(safe_field(pos, "x"), 0))
+            f.y = round2(sfix_num(safe_field(pos, "y"), 0))
+        end
+
+        guard_time = math.floor(safe_field(player_obj, "guard_time") or 0)
+        damage_time = math.floor(safe_field(player_obj, "damage_time") or 0)
+
+        local act_param = safe_field(player_obj, "mpActParam")
+        local eng = nil
+        if act_param then
+            local part = safe_field(act_param, "ActionPart")
+            if part then eng = safe_field(part, "_Engine") end
+        end
+
+        if eng then
+            f.actionId = math.floor(eng:get_ActionID() or 0)
+            cur_frame = math.floor(sfix_num(eng:get_ActionFrame(), 0))
+            end_frame = math.floor(sfix_num(eng:get_ActionFrameNum(), 0))
+            margin_frame = math.floor(sfix_num(eng:get_MarginFrame(), 0))
+            f.moveFrame = cur_frame
+            if end_frame > cur_frame then
+                f.recoveryLeft = end_frame - cur_frame
+            end
+        end
+    end)
+
+    -- Classify fighter state from real engine values
+    if damage_time > 0 then
+        f.state = "hitstun"
+        f.stunLeft = damage_time
+        f.moveName = "Hitstun"
+        if prev_dmg == 0 then
+            f.hitResult = "hit"
+        end
+    elseif guard_time > 0 then
+        f.state = "blockstun"
+        f.stunLeft = guard_time
+        f.moveName = "Block"
+        if prev_guard == 0 then
+            f.hitResult = "block"
+        end
+    elseif f.y > 0.12 then
+        f.state = "jump"
+        f.moveName = f.actionId > 0 and ("Jump #" .. tostring(f.actionId)) or "Jump"
+    elseif f.actionId >= 200 then
+        f.moveName = "Act #" .. tostring(f.actionId)
+        f.pressedButton = (cur_frame <= 2)
+        if margin_frame > 0 and cur_frame > margin_frame then
+            f.state = "recovery"
+        elseif cur_frame <= 8 then
+            f.state = "startup"
+        elseif f.recoveryLeft > 10 then
+            f.state = "active"
+        else
+            f.state = "recovery"
+        end
+    else
+        f.state = "idle"
+        f.moveName = "Idle"
     end
 
-    pcall(function()
-        -- Example accessor hooks (adjust names after running sf6_replay_probe.lua)
-        if player_obj.get_field then
-            local hp = player_obj:get_field("Vital") or player_obj:get_field("HP")
-            if hp ~= nil then f.hp = hp end
-            local drive = player_obj:get_field("DriveGauge")
-            if drive ~= nil then
-                f.drive = drive
-                f.burnout = (drive <= 0)
-            end
-            local act = player_obj:get_field("ActionID")
-            if act ~= nil then
-                f.actionId = act
-                f.moveName = "Action #" .. tostring(act)
-            end
-        end
-    end)
-
-    return f
+    return f, guard_time, damage_time
 end
 
-local function read_match_meta()
-    return {
-        p1 = { name = "P1", characterId = "ryu", mr = 0 },
-        p2 = { name = "P2", characterId = "ken", mr = 0 },
-        winnerSide = 1,
-        gameVersion = "SF6 Live Export",
-    }
-end
-
-local function get_players()
-    local p1_obj, p2_obj = nil, nil
-    pcall(function()
-        local bm = sdk.get_managed_singleton("app.battle.BattleManager")
-        if bm ~= nil and bm.get_field then
-            p1_obj = bm:get_field("Player1")
-            p2_obj = bm:get_field("Player2")
-        end
-    end)
-    return p1_obj, p2_obj
-end
-
-local function flush_round(winner_side)
-    if #state.frames == 0 then return end
+local function flush_round(winner_hint)
+    if #state.frames < 10 then
+        state.frames = {}
+        return
+    end
+    local last = state.frames[#state.frames]
+    local w = winner_hint
+    if not w then
+        w = (last.p1.hp >= last.p2.hp) and 1 or 2
+    end
     table.insert(state.rounds, {
         roundNumber = state.current_round,
-        winnerSide = winner_side or 1,
+        winnerSide = w,
         frames = state.frames,
     })
     state.frames = {}
     state.current_round = state.current_round + 1
 end
 
-local function export_match_json()
-    flush_round(1)
-    if #state.rounds == 0 then return end
+local function export_json()
+    flush_round(nil)
+    if #state.rounds == 0 then
+        state.last_status = "No frames to export yet."
+        state.recording = false
+        return
+    end
 
-    local meta = read_match_meta()
+    local p1_wins, p2_wins = 0, 0
+    for _, r in ipairs(state.rounds) do
+        if r.winnerSide == 1 then p1_wins = p1_wins + 1 else p2_wins = p2_wins + 1 end
+    end
+    local match_winner = (p1_wins >= p2_wins) and 1 or 2
+
     local payload = {
         schemaVersion = SCHEMA_VERSION,
-        matchId = state.match_id or ("live-" .. os.date("%Y%m%d-%H%M%S")),
+        matchId = state.match_id or ("sf6-" .. os.date("%Y%m%d-%H%M%S")),
         playedAt = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-        gameVersion = meta.gameVersion,
+        gameVersion = "SF6 Live Export",
         playerSide = state.player_side,
-        p1 = meta.p1,
-        p2 = meta.p2,
-        winnerSide = meta.winnerSide,
+        p1 = { name = "P1", characterId = ROSTER[state.p1_char_idx] or "ryu", mr = 0 },
+        p2 = { name = "P2", characterId = ROSTER[state.p2_char_idx] or "ken", mr = 0 },
+        winnerSide = match_winner,
         rounds = state.rounds,
     }
 
@@ -151,125 +286,162 @@ local function export_match_json()
     end)
 
     if ok then
-        state.last_export = "已自动导出: " .. filename
-        notify_hud("回放已自动导出 JSON，网页端将自动导入", 0xFF10B981)
+        state.last_export = filename
+        state.last_status = "EXPORTED: reframework/data/" .. filename
     else
-        state.last_export = "导出失败: " .. tostring(err)
-        notify_hud("导出失败，请检查 reframework/data 目录权限", 0xFFF43F5E)
+        state.last_status = "EXPORT ERROR: " .. tostring(err)
     end
 
     state.recording = false
     state.rounds = {}
     state.frames = {}
     state.current_round = 1
+    state.total_frames_recorded = 0
+    state.auto_char_detected = false
     state.match_id = nil
 end
 
-local function check_realtime_hud_alerts(frame_idx, p1, p2)
-    local me = state.player_side == 1 and p1 or p2
-    local opp = state.player_side == 1 and p2 or p1
-
-    -- Track blockstun exit for live gap / frame-trap alert
-    local prev_blk = state.player_side == 1 and state.prev_p1_blockstun or state.prev_p2_blockstun
-    local cur_blk = (me.state == "blockstun")
-    if prev_blk and not cur_blk then
-        if state.player_side == 1 then
-            state.last_p1_block_end = frame_idx
-        else
-            state.last_p2_block_end = frame_idx
-        end
+local function start_new_recording(cPlayer)
+    state.recording = true
+    state.current_round = 1
+    state.rounds = {}
+    state.frames = {}
+    state.total_frames_recorded = 0
+    state.prev_p1_guard = 0
+    state.prev_p2_guard = 0
+    state.prev_p1_dmg = 0
+    state.prev_p2_dmg = 0
+    state.match_id = "sf6-" .. os.date("%Y%m%d-%H%M%S")
+    if cPlayer then
+        local p1_idx, ok1 = try_detect_char(cPlayer[0], state.p1_char_idx)
+        local p2_idx, ok2 = try_detect_char(cPlayer[1], state.p2_char_idx)
+        if ok1 then state.p1_char_idx = p1_idx end
+        if ok2 then state.p2_char_idx = p2_idx end
+        state.auto_char_detected = (ok1 and ok2)
     end
-
-    local last_blk_end = state.player_side == 1 and state.last_p1_block_end or state.last_p2_block_end
-    local gap = frame_idx - last_blk_end
-
-    if me.hitResult == "counter" and gap >= 1 and gap <= 3 then
-        notify_hud(string.format("[帧陷阱吃康] %dF 空隙内抢招被打康", gap), 0xFF00B4F5)
-    elseif me.hitResult == "block" and gap >= 4 and gap <= 12 then
-        notify_hud(string.format("[伪连空隙] 存在 %dF 可打断空隙", gap), 0xFFD4B606)
-    elseif me.hitResult == "block" and me.frameAdv >= 4 then
-        notify_hud(string.format("[确反窗口] 对手 %dF 不利，可反击!", -me.frameAdv), 0xFF5E3FF4)
-    end
-
-    if state.player_side == 1 then
-        state.prev_p1_blockstun = cur_blk
-    else
-        state.prev_p2_blockstun = cur_blk
-    end
-
-    if state.hud_timer > 0 then
-        state.hud_timer = state.hud_timer - 1
-    end
+    state.last_status = "Recording... (" .. state.match_id .. ")"
 end
 
--- Main per-frame replay hook (strictly inactive outside replay mode)
 re.on_pre_application_entry("UpdateBehavior", function()
-    if not state.enabled then return end
+    local sPlayer, cPlayer, sTeam, cTeam = get_battle_refs()
+    local live = is_battle_active(sPlayer, cPlayer)
+    state.battle_live = live
 
-    local active = is_replay_playback_active()
-    if active and not state.in_replay then
-        -- Replay just started
-        state.in_replay = true
-        state.recording = true
-        state.current_round = 1
-        state.rounds = {}
-        state.frames = {}
-        state.match_id = "sf6-" .. os.date("%Y%m%d-%H%M%S")
-        notify_hud("检测到回放开始：正在自动录制逐帧数据...", 0xFF10B981)
-    elseif not active and state.in_replay then
-        -- Replay ended -> auto export JSON for the Web App watcher
-        state.in_replay = false
-        if state.recording then
-            export_match_json()
+    if live then
+        local p1_obj, p2_obj, t1_obj, t2_obj = nil, nil, nil, nil
+        pcall(function() p1_obj = cPlayer[0] end)
+        pcall(function() p2_obj = cPlayer[1] end)
+        if cTeam then
+            pcall(function() t1_obj = cTeam[0] end)
+            pcall(function() t2_obj = cTeam[1] end)
         end
+
+        local p1, g1, d1 = read_fighter(p1_obj, t1_obj, state.prev_p1_hp, state.prev_p1_guard, state.prev_p1_dmg)
+        local p2, g2, d2 = read_fighter(p2_obj, t2_obj, state.prev_p2_hp, state.prev_p2_guard, state.prev_p2_dmg)
+
+        -- Compute frame advantage on block / hit
+        if p1.hitResult == "block" and p2.recoveryLeft > 0 then
+            p1.frameAdv = p2.recoveryLeft - g1
+            p2.frameAdv = -p1.frameAdv
+        end
+        if p2.hitResult == "block" and p1.recoveryLeft > 0 then
+            p2.frameAdv = p1.recoveryLeft - g2
+            p1.frameAdv = -p2.frameAdv
+        end
+
+        state.live_p1_summary = string.format(
+            "HP %d | DR %d | SA %d | X %.2f | Act %d | G %d H %d",
+            p1.hp, p1.drive, p1.superMeter, p1.x, p1.actionId, g1, d1
+        )
+        state.live_p2_summary = string.format(
+            "HP %d | DR %d | SA %d | X %.2f | Act %d | G %d H %d",
+            p2.hp, p2.drive, p2.superMeter, p2.x, p2.actionId, g2, d2
+        )
+
+        if state.auto_record and not state.was_live and not state.recording then
+            start_new_recording(cPlayer)
+        end
+
+        if state.recording then
+            -- Auto-detect round transition when HP resets to near full after a KO / damage
+            if state.cooldown_frames > 0 then
+                state.cooldown_frames = state.cooldown_frames - 1
+            elseif #state.frames > 90 then
+                local hp_dropped = (state.prev_p1_hp < 4000 or state.prev_p2_hp < 4000)
+                local hp_reset = (p1.hp >= 9500 and p2.hp >= 9500)
+                if hp_dropped and hp_reset then
+                    local w = (state.prev_p1_hp >= state.prev_p2_hp) and 1 or 2
+                    flush_round(w)
+                    state.cooldown_frames = 60
+                end
+            end
+
+            table.insert(state.frames, {
+                frame = #state.frames + 1,
+                p1 = p1,
+                p2 = p2,
+            })
+            state.total_frames_recorded = state.total_frames_recorded + 1
+        end
+
+        state.prev_p1_hp = p1.hp
+        state.prev_p2_hp = p2.hp
+        state.prev_p1_guard = g1
+        state.prev_p2_guard = g2
+        state.prev_p1_dmg = d1
+        state.prev_p2_dmg = d2
+    elseif state.was_live and state.recording and state.auto_record then
+        export_json()
     end
 
-    if not state.recording then return end
-
-    local frame_idx = #state.frames + 1
-    local p1_obj, p2_obj = get_players()
-    local p1 = read_fighter_state(p1_obj, frame_idx)
-    local p2 = read_fighter_state(p2_obj, frame_idx)
-
-    table.insert(state.frames, {
-        frame = frame_idx,
-        p1 = p1,
-        p2 = p2,
-    })
-
-    check_realtime_hud_alerts(frame_idx, p1, p2)
+    state.was_live = live
 end)
 
--- Lightweight real-time overlay during replay playback
-re.on_frame(function()
-    if not state.show_hud or not state.in_replay then return end
-    if state.hud_timer <= 0 or state.last_hud_alert == "" then return end
-
-    imgui.set_next_window_pos({ 24, 24 }, 0)
-    imgui.begin_window("SF6ReplayLabHUD", nil, 0x1 | 0x2 | 0x4 | 0x8 | 0x40)
-    imgui.text_colored("SF6 Replay Lab · 回放实时提示", 0xFFD4B606)
-    imgui.text_colored(state.last_hud_alert, state.last_hud_color)
-    imgui.end_window()
-end)
-
--- REFramework settings menu
 re.on_draw_ui(function()
-    if imgui.tree_node("SF6 Replay Lab - Exporter & HUD") then
-        local changed, val = imgui.checkbox("启用回放自动导出 (仅离线回放)", state.enabled)
-        if changed then state.enabled = val end
+    if imgui.tree_node("SF6Replay - Exporter") then
+        imgui.text_colored(
+            "Battle Active: " .. (state.battle_live and "YES (Reading gBattle)" or "NO (Enter a Replay)"),
+            state.battle_live and 0xFF50FA7B or 0xFFFFB86C
+        )
+        imgui.text("Status: " .. state.last_status)
+        imgui.text("Last Export: " .. state.last_export)
+        imgui.separator()
 
-        local changed_h, val_h = imgui.checkbox("回放时显示实时 HUD 提示", state.show_hud)
-        if changed_h then state.show_hud = val_h end
+        imgui.text("P1: " .. state.live_p1_summary)
+        imgui.text("P2: " .. state.live_p2_summary)
+        imgui.separator()
 
-        local s_changed, s_val = imgui.slider_int("自身视角 (1=P1, 2=P2)", state.player_side, 1, 2)
-        if s_changed then state.player_side = s_val end
+        local ca, va = imgui.checkbox("Auto-Record & Auto-Export when Replay ends", state.auto_record)
+        if ca then state.auto_record = va end
 
-        imgui.text("状态: " .. (state.in_replay and "回放录制中..." or "等待进入回放"))
-        imgui.text("当前已采样帧数: " .. tostring(#state.frames))
-        imgui.text("上次导出: " .. state.last_export)
-        if imgui.button("手动结束并导出当前 JSON") then
-            export_match_json()
+        local cs, vs = imgui.slider_int("My Side (1=P1, 2=P2)", state.player_side, 1, 2)
+        if cs then state.player_side = vs end
+
+        local cp1, vp1 = imgui.combo("P1 Character", state.p1_char_idx, ROSTER)
+        if cp1 then state.p1_char_idx = vp1 end
+
+        local cp2, vp2 = imgui.combo("P2 Character", state.p2_char_idx, ROSTER)
+        if cp2 then state.p2_char_idx = vp2 end
+
+        imgui.text(string.format(
+            "Recording: %s | Round: %d | Frames: %d (Total: %d)",
+            state.recording and "ON" or "OFF",
+            state.current_round,
+            #state.frames,
+            state.total_frames_recorded
+        ))
+
+        if not state.recording then
+            if imgui.button("Start Recording Now") then
+                local _, cPlayer = get_battle_refs()
+                start_new_recording(cPlayer)
+            end
+        else
+            if imgui.button("Stop & Export JSON Now") then
+                export_json()
+            end
         end
+
         imgui.tree_pop()
     end
 end)
