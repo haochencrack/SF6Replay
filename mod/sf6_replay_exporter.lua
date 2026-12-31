@@ -2,7 +2,7 @@
 -- Schema Version: 1.0 (Compatible with SF6Replay Web App + Auto-Recorder Daemon)
 -- Features:
 --   1. True Replay-Only detection via gBattle.Setting.GameMode (app.EGameMode enum or value 24).
---   2. Dynamic RE Engine enum reflection on gBattle.Setting.TeamData to auto-detect ALL 30 characters.
+--   2. Auto-detects ALL 30 SF6 characters via gBattle.Player.mPlayerType, Info.set_info.PlType, and TeamData fallback.
 --   3. Real vital_max (e.g. 10500 Alex), counter_dm_flag/counter_fw_flag, and cTeam.mWinCount.
 --   4. Writes recorder_signal.json on Replay start/end so the local Node daemon auto-starts/stops video capture.
 -- Safety: STRICTLY OFFLINE REPLAY MODE ONLY by default. REFramework auto-disables Lua online.
@@ -12,7 +12,46 @@
 local DATA_DIR = "sf6_replay_lab/"
 local EXPORT_DIR = DATA_DIR .. "replays/"
 local SIGNAL_FILE = DATA_DIR .. "recorder_signal.json"
+local DEBUG_FILE = DATA_DIR .. "char_detect_debug.json"
 local SCHEMA_VERSION = "1.0"
+
+-- Official Capcom SF6 internal mPlayerType / PlType / esf character IDs (23 and 24 unused).
+local SF6_CHAR_ID_MAP = {
+    [1] = "ryu",
+    [2] = "luke",
+    [3] = "kimberly",
+    [4] = "chunli",
+    [5] = "manon",
+    [6] = "zangief",
+    [7] = "jp",
+    [8] = "dhalsim",
+    [9] = "cammy",
+    [10] = "ken",
+    [11] = "deejay",
+    [12] = "lily",
+    [13] = "aki",
+    [14] = "rashid",
+    [15] = "blanka",
+    [16] = "juri",
+    [17] = "marisa",
+    [18] = "guile",
+    [19] = "ed",
+    [20] = "ehonda",
+    [21] = "jamie",
+    [22] = "akuma",
+    [25] = "sagat",
+    [26] = "bison",
+    [27] = "terry",
+    [28] = "mai",
+    [29] = "elena",
+    [30] = "cviper",
+    [31] = "alex",
+    [32] = "ingrid",
+    -- SiRN / Dark special variants map back to base roster IDs
+    [101] = "akuma",
+    [102] = "bison",
+    [103] = "ingrid",
+}
 
 local ROSTER = {
     "ryu", "ken", "akuma", "cammy", "luke", "chunli", "guile", "juri",
@@ -54,6 +93,10 @@ local state = {
     p2_char_idx = 2,
     p1_detected = false,
     p2_detected = false,
+    p1_raw_id = nil,
+    p2_raw_id = nil,
+    detect_source = "-",
+    wrote_detect_debug = false,
     detected_mode_label = "-",
     current_round = 1,
     last_round_no = nil,
@@ -129,6 +172,16 @@ local function resolve_enum_name(type_def, int_val)
     return map[int_val]
 end
 
+local function write_json_file(path, payload)
+    pcall(function()
+        if json and json.dump_file then
+            json.dump_file(path, payload)
+        else
+            fs.write(path, json.dump_string(payload))
+        end
+    end)
+end
+
 local function write_signal(signal_state, extra)
     local payload = {
         state = signal_state,
@@ -137,13 +190,84 @@ local function write_signal(signal_state, extra)
     if extra then
         for k, v in pairs(extra) do payload[k] = v end
     end
-    pcall(function()
-        if json and json.dump_file then
-            json.dump_file(SIGNAL_FILE, payload)
-        else
-            fs.write(SIGNAL_FILE, json.dump_string(payload))
+    write_json_file(SIGNAL_FILE, payload)
+end
+
+local function read_scalar_id(val)
+    if val == nil then return nil end
+    local num = nil
+    if type(val) == "number" then
+        num = val
+    else
+        local candidates = {
+            function() return val.mValue end,
+            function() return val:get_field("mValue") end,
+            function() return val.value__ end,
+            function() return val:get_field("value__") end,
+            function() return val.v end,
+            function() return tonumber(val:call("ToString()")) end,
+        }
+        for _, getter in ipairs(candidates) do
+            local ok, res = pcall(getter)
+            if ok and type(res) == "number" then
+                num = res
+                break
+            end
         end
-    end)
+    end
+    if type(num) ~= "number" then return nil end
+    if num ~= num or num ~= math.floor(num) then return nil end
+    if num <= 0 or num == 254 or num == 255 then return nil end
+    return num
+end
+
+local function map_sf6_char_id(raw_id)
+    if type(raw_id) ~= "number" then return nil end
+    return SF6_CHAR_ID_MAP[raw_id]
+end
+
+local function get_array_pair(arr)
+    if arr == nil then return nil, nil end
+    local a0, a1 = nil, nil
+    pcall(function() a0 = arr[0] end)
+    pcall(function() a1 = arr[1] end)
+    if a0 == nil then pcall(function() a0 = arr:get_element(0) end) end
+    if a1 == nil then pcall(function() a1 = arr:get_element(1) end) end
+    if a0 == nil or a1 == nil then
+        local ok_e, elems = pcall(function() return arr:get_elements() end)
+        if ok_e and type(elems) == "table" then
+            -- REFramework :get_elements() returns a 1-indexed Lua table.
+            if a0 == nil then a0 = elems[1] end
+            if a1 == nil then a1 = elems[2] end
+        end
+    end
+    return a0, a1
+end
+
+local function read_mplayer_types(sPlayer)
+    if not sPlayer then return nil, nil end
+    local mtypes = safe_field(sPlayer, "mPlayerType")
+    if not mtypes then return nil, nil end
+    local e0, e1 = get_array_pair(mtypes)
+    return read_scalar_id(e0), read_scalar_id(e1)
+end
+
+local function read_info_pltypes(sInfo)
+    if not sInfo then return nil, nil end
+    local set_info = safe_field(sInfo, "set_info")
+    if not set_info then return nil, nil end
+    local e0, e1 = nil, nil
+    local ok_e, elems = pcall(function() return set_info:get_elements() end)
+    if ok_e and type(elems) == "table" then
+        -- REFramework :get_elements() returns a 1-indexed Lua table.
+        e0 = elems[1]
+        e1 = elems[2]
+    end
+    if e0 == nil then pcall(function() e0 = set_info[0] end) end
+    if e1 == nil then pcall(function() e1 = set_info[1] end) end
+    local id0 = e0 and read_scalar_id(safe_field(e0, "PlType")) or nil
+    local id1 = e1 and read_scalar_id(safe_field(e1, "PlType")) or nil
+    return id0, id1
 end
 
 local function normalize_enum_char_name(raw_name)
@@ -220,19 +344,126 @@ local function detect_char_from_object(obj, depth, visited)
     return nil
 end
 
-local function detect_characters(sSetting)
-    if not sSetting then return nil, nil end
+local function detect_characters(sPlayer, sInfo, sSetting)
     local c1, c2 = nil, nil
-    pcall(function()
-        local team_data = safe_field(sSetting, "TeamData")
-        if team_data then
-            local td0 = team_data[0]
-            local td1 = team_data[1]
-            if td0 then c1 = detect_char_from_object(td0, 0, {}) end
-            if td1 then c2 = detect_char_from_object(td1, 0, {}) end
+    local raw1, raw2 = nil, nil
+    local sources = {}
+    local function add_source(name)
+        for _, s in ipairs(sources) do
+            if s == name then return end
         end
-    end)
-    return c1, c2
+        table.insert(sources, name)
+    end
+
+    -- Tier 1: gBattle.Player.mPlayerType[0/1].mValue (verified primary source in SF6 Replay & Match)
+    local m1, m2 = read_mplayer_types(sPlayer)
+    if m1 then
+        local mapped = map_sf6_char_id(m1)
+        if mapped then
+            c1, raw1 = mapped, m1
+            add_source("mPlayerType")
+        end
+    end
+    if m2 then
+        local mapped = map_sf6_char_id(m2)
+        if mapped then
+            c2, raw2 = mapped, m2
+            add_source("mPlayerType")
+        end
+    end
+
+    -- Tier 2: gBattle.Info.set_info[1/2].PlType (secondary fallback)
+    if not c1 or not c2 then
+        local i1, i2 = read_info_pltypes(sInfo)
+        if not c1 and i1 then
+            local mapped = map_sf6_char_id(i1)
+            if mapped then
+                c1, raw1 = mapped, i1
+                add_source("Info.PlType")
+            end
+        end
+        if not c2 and i2 then
+            local mapped = map_sf6_char_id(i2)
+            if mapped then
+                c2, raw2 = mapped, i2
+                add_source("Info.PlType")
+            end
+        end
+    end
+
+    -- Tier 3: gBattle.Setting.TeamData recursive enum reflection fallback
+    if (not c1 or not c2) and sSetting then
+        pcall(function()
+            local team_data = safe_field(sSetting, "TeamData")
+            if team_data then
+                local td0, td1 = get_array_pair(team_data)
+                if not c1 and td0 then
+                    local found = detect_char_from_object(td0, 0, {})
+                    if found then
+                        c1 = found
+                        add_source("Setting.TeamData")
+                    end
+                end
+                if not c2 and td1 then
+                    local found = detect_char_from_object(td1, 0, {})
+                    if found then
+                        c2 = found
+                        add_source("Setting.TeamData")
+                    end
+                end
+            end
+        end)
+    end
+
+    local source_label = (#sources > 0) and table.concat(sources, "+") or "-"
+    return c1, c2, raw1, raw2, source_label
+end
+
+local function apply_detected_characters(sPlayer, sInfo, sSetting, write_debug_on_fail)
+    local d1, d2, raw1, raw2, source = detect_characters(sPlayer, sInfo, sSetting)
+    local changed = false
+
+    if d1 and roster_index_of(d1) then
+        local idx1 = roster_index_of(d1)
+        if not state.p1_detected or state.p1_char_idx ~= idx1 then
+            state.p1_char_idx = idx1
+            state.p1_detected = true
+            changed = true
+        end
+    end
+    if raw1 ~= nil then state.p1_raw_id = raw1 end
+
+    if d2 and roster_index_of(d2) then
+        local idx2 = roster_index_of(d2)
+        if not state.p2_detected or state.p2_char_idx ~= idx2 then
+            state.p2_char_idx = idx2
+            state.p2_detected = true
+            changed = true
+        end
+    end
+    if raw2 ~= nil then state.p2_raw_id = raw2 end
+
+    if source ~= "-" then state.detect_source = source end
+
+    if write_debug_on_fail and (not state.p1_detected or not state.p2_detected) and not state.wrote_detect_debug then
+        state.wrote_detect_debug = true
+        local m1, m2 = read_mplayer_types(sPlayer)
+        local i1, i2 = read_info_pltypes(sInfo)
+        write_json_file(DEBUG_FILE, {
+            updatedAt = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+            matchId = state.match_id or "",
+            gameMode = state.detected_mode_label,
+            p1Detected = state.p1_detected,
+            p2Detected = state.p2_detected,
+            raw1 = raw1,
+            raw2 = raw2,
+            source = source,
+            mPlayerTypeRaw = { m1, m2 },
+            infoPlTypeRaw = { i1, i2 },
+        })
+    end
+
+    return changed
 end
 
 local function get_battle_refs()
@@ -240,16 +471,17 @@ local function get_battle_refs()
         local ok, gb = pcall(function() return sdk.find_type_definition("gBattle") end)
         if ok and gb then gBattleCache = gb end
     end
-    if gBattleCache == nil then return nil, nil, nil, nil, nil, nil end
+    if gBattleCache == nil then return nil, nil, nil, nil, nil, nil, nil end
 
-    local sPlayer, cPlayer, sTeam, cTeam, sRound, sSetting = nil, nil, nil, nil, nil, nil
+    local sPlayer, cPlayer, sTeam, cTeam, sRound, sSetting, sInfo = nil, nil, nil, nil, nil, nil, nil
     pcall(function() sPlayer = gBattleCache:get_field("Player"):get_data(nil) end)
     pcall(function() sTeam = gBattleCache:get_field("Team"):get_data(nil) end)
     pcall(function() sRound = gBattleCache:get_field("Round"):get_data(nil) end)
     pcall(function() sSetting = gBattleCache:get_field("Setting"):get_data(nil) end)
+    pcall(function() sInfo = gBattleCache:get_field("Info"):get_data(nil) end)
     if sPlayer then cPlayer = safe_field(sPlayer, "mcPlayer") end
     if sTeam then cTeam = safe_field(sTeam, "mcTeam") end
-    return sPlayer, cPlayer, sTeam, cTeam, sRound, sSetting
+    return sPlayer, cPlayer, sTeam, cTeam, sRound, sSetting, sInfo
 end
 
 local function check_is_replay_mode(sSetting)
@@ -496,7 +728,7 @@ local function export_json()
     state.match_id = nil
 end
 
-local function start_new_recording(sSetting)
+local function start_new_recording(sPlayer, sInfo, sSetting)
     state.recording = true
     state.current_round = 1
     state.last_round_no = nil
@@ -511,13 +743,15 @@ local function start_new_recording(sSetting)
     state.prev_p2_dmg = 0
     state.last_p1_wins = 0
     state.last_p2_wins = 0
+    state.p1_detected = false
+    state.p2_detected = false
+    state.p1_raw_id = nil
+    state.p2_raw_id = nil
+    state.detect_source = "-"
+    state.wrote_detect_debug = false
     state.match_id = "sf6-" .. os.date("%Y%m%d-%H%M%S")
 
-    local d1, d2 = detect_characters(sSetting)
-    state.p1_detected = (d1 ~= nil)
-    state.p2_detected = (d2 ~= nil)
-    if d1 and roster_index_of(d1) then state.p1_char_idx = roster_index_of(d1) end
-    if d2 and roster_index_of(d2) then state.p2_char_idx = roster_index_of(d2) end
+    apply_detected_characters(sPlayer, sInfo, sSetting, true)
 
     local p1_char = ROSTER[state.p1_char_idx] or "ryu"
     local p2_char = ROSTER[state.p2_char_idx] or "ken"
@@ -532,7 +766,7 @@ local function start_new_recording(sSetting)
 end
 
 re.on_pre_application_entry("UpdateBehavior", function()
-    local _, cPlayer, _, cTeam, sRound, sSetting = get_battle_refs()
+    local sPlayer, cPlayer, _, cTeam, sRound, sSetting, sInfo = get_battle_refs()
     local is_replay, mode_label = check_is_replay_mode(sSetting)
     state.in_replay_mode = is_replay
     state.detected_mode_label = mode_label
@@ -547,7 +781,20 @@ re.on_pre_application_entry("UpdateBehavior", function()
         state.end_round_wait = 0
 
         if state.auto_record and not state.recording then
-            start_new_recording(sSetting)
+            start_new_recording(sPlayer, sInfo, sSetting)
+        elseif not state.p1_detected or not state.p2_detected then
+            local newly_detected = apply_detected_characters(sPlayer, sInfo, sSetting, false)
+            if newly_detected and state.recording then
+                local p1_char = ROSTER[state.p1_char_idx] or "ryu"
+                local p2_char = ROSTER[state.p2_char_idx] or "ken"
+                state.last_status = "Recording Replay: " .. p1_char .. " vs " .. p2_char
+                write_signal("recording", {
+                    matchId = state.match_id,
+                    p1 = p1_char,
+                    p2 = p2_char,
+                    startedAt = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+                })
+            end
         end
 
         local p1_obj, p2_obj, t1_obj, t2_obj = nil, nil, nil, nil
@@ -635,9 +882,10 @@ re.on_draw_ui(function()
         imgui.text("Status: " .. state.last_status)
         imgui.text("Last Export: " .. state.last_export)
         imgui.text(string.format(
-            "Detected: P1=%s (%s) | P2=%s (%s) | Wins %d-%d",
-            ROSTER[state.p1_char_idx] or "?", state.p1_detected and "auto" or "manual",
-            ROSTER[state.p2_char_idx] or "?", state.p2_detected and "auto" or "manual",
+            "Detected: P1=%s (%s #%s) | P2=%s (%s #%s) | Src: %s | Wins %d-%d",
+            ROSTER[state.p1_char_idx] or "?", state.p1_detected and "auto" or "manual", tostring(state.p1_raw_id or "-"),
+            ROSTER[state.p2_char_idx] or "?", state.p2_detected and "auto" or "manual", tostring(state.p2_raw_id or "-"),
+            state.detect_source or "-",
             state.last_p1_wins, state.last_p2_wins
         ))
         imgui.separator()
@@ -670,8 +918,8 @@ re.on_draw_ui(function()
 
         if not state.recording then
             if imgui.button("Start Recording Now") then
-                local _, _, _, _, _, sSetting = get_battle_refs()
-                start_new_recording(sSetting)
+                local sPlayer, _, _, _, _, sSetting, sInfo = get_battle_refs()
+                start_new_recording(sPlayer, sInfo, sSetting)
             end
         else
             if imgui.button("Stop & Export JSON Now") then

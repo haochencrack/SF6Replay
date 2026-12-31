@@ -7,7 +7,7 @@
 
 ## 核心功能
 
-- **全自动回放联动录制（零点击）**：在 SF6 里播放 CFN 回放时，配套 Lua 脚本会自动锁定 **Replay 模式**、动态识别双方角色（全 30 角色），并向本地服务发送 `recorder_signal.json` 信号；本地服务自动调用 **OBS WebSocket**（优先）或 **FFmpeg 硬件编码（NVENC）** 开录、停录，并将 `<matchId>.json` 与 `<matchId>.mp4` 自动配对入库。
+- **全自动回放联动录制（零点击）**：在 SF6 里播放 CFN 回放时，配套 Lua 脚本会自动锁定 **Replay 模式**、通过 `gBattle.Player.mPlayerType` + `gBattle.Info.set_info.PlType` 真实识别双方角色（覆盖 Year 1–3 全 30 名角色），并向本地服务发送 `recorder_signal.json` 信号；本地服务默认自动调用 **OBS Studio WebSocket**（Windows DX12 零黑屏）或备用 **FFmpeg（NVENC）** 开录、停录，并自动将 `<matchId>.json` 与 `<matchId>.mp4` 配对入库。
 - **真实录像同步复盘**：支持自动配对或拖入 OBS / Steam / ShadowPlay / Xbox Game Bar 的 `.mp4 / .webm / .mov`，提供 `±1F` 逐帧步进、0.25x~1.5x 慢放、A-B 循环、画面画笔/箭头/圆圈标注（Telestrator）、一键对齐失误帧与失误自动暂停。
 - **全 30 角色经典 6 键最大伤确反**：读取确反那一帧的有利帧数、间距、版中/版边、斗气格数与烧干状态、SA/残血 CA 气槽和对手剩余血量，自动给出「可斩杀 KO（省资源最优）/ 满资源最大伤 / 无资源保底」，用彩色经典 6 键图标直观标出按键并支持一键复制。
 - **失误识别与高分段参考**：按 60FPS 检测真帧陷阱、伪连空隙、漏确反、确反亏伤、漏防空、DI 未反应与拆投空挥吃垫步，提供地道格斗术语解法（`OD升龙`、`抢 4F`、`PP`、`绿冲`、`反DI`、`延迟拆投` 等）及 1800+ MR 实战选择分布。
@@ -28,14 +28,14 @@
    - 将本仓库 `mod/`（或 N 网压缩包根目录 `reframework/autorun/`）里的两个 Lua 脚本复制到 `<SF6根目录>\reframework\autorun\`：
      - `sf6_replay_exporter.lua`
      - `sf6_replay_probe.lua`
-3. **自动录视频后端（二选一，推荐 FFmpeg 或 OBS）**
-   - **方式 A · 免开 OBS（推荐，支持 N 卡 NVENC 硬件编码）**：
+3. **自动录视频后端（推荐 OBS WebSocket）**
+   - **方式 A · 联动 OBS Studio WebSocket（强烈推荐，Windows DX12 零黑屏）**：
+     打开 OBS → **工具 → WebSocket 服务器设置 → 勾选「启用 WebSocket 服务器」**（默认端口 `4455`），在来源中添加 **「游戏采集」** 或 **「窗口采集」** 指向 `Street Fighter 6`。日常保持 OBS 在后台打开，在 SF6Replay 网页右上角「自动识别」抽屉点击 **「检测 OBS」** 确认连通即可；回放结束时会自动重命名并归档至 `C:\Users\<用户名>\Videos\SF6Replay\<matchId>.mp4`。
+   - **方式 B · FFmpeg 录屏（仅适合窗口化/非 DX12 或手动备用）**：
      ```powershell
      winget install --id Gyan.FFmpeg.Essentials -e
      ```
-     本地服务会自动在 `PATH` 或 WinGet 安装目录找到 `ffmpeg.exe`，默认录屏输出到 `C:\Users\<用户名>\Videos\SF6Replay\`。
-   - **方式 B · 联动 OBS（画质自定义更强）**：
-     打开 OBS → **工具 → WebSocket 服务器设置 → 勾选「启用 WebSocket 服务器」**（默认端口 `4455`），开启时 SF6Replay 会自动优先控制 OBS 启停录制。
+     注意：Windows 上 SF6 使用 DirectX 12 全屏/无边框窗口，直接用 FFmpeg `gdigrab` 容易抓到黑屏，因此默认后端已改为 OBS WebSocket，FFmpeg 仅作备用。
    - *(如不需要自动录视频，也可在网页右上角「自动识别」抽屉里停用自动录制，改用 `Win + Alt + R` 或 `Win + Alt + G` 录屏后拖入。)*
 
 ### 二、日常使用（零手动点击）
@@ -66,12 +66,12 @@ REFramework 默认会在排位 / 休闲 / 房间联机对局中自动关闭 Lua 
 ### 脚本说明与补丁校准
 
 - **`mod/sf6_replay_exporter.lua`（静默全自动回放导出脚本）**
-  - 读取 SF6 真实 **`gBattle`** RE Engine 结构（`Player.mcPlayer`、`Team.mcTeam`、`Round.RoundNo`、`Setting.GameMode`、`Setting.TeamData`），坐标自动转换为米制（`cm ÷ 100`）；
-  - 动态枚举反射 `gBattle.Setting.TeamData` 自动识别全 **30 名角色**（并读取真实 `vital_max`、`counter_dm_flag`、`cTeam.mWinCount`）；
-  - 回放开始/结束自动写出 `reframework/data/sf6_replay_lab/recorder_signal.json` 触发本地 OBS/FFmpeg 自动录屏，并输出 `reframework/data/sf6_replay_lab/replays/<matchId>.json`；
-  - 菜单界面采用纯英文 ASCII 显示（避免 REFramework 默认字体缺少中文字库导致空白），更新脚本后可在游戏内按 **`Insert` → `ScriptRunner` → `Reset Scripts`** 热重载。
-- **`mod/sf6_replay_probe.lua`（版本字段探测脚本 Field Probe）**
-  - SF6 大版本或平衡补丁更新后，在回放模式按 **`Insert`** → `Script Generated UI` → `SF6Replay - Field Probe`，一键递归导出 `GameMode`、`TeamData` 与战斗对象快照至 `reframework/data/sf6_replay_lab/probe_dump.txt`，用于快速核对最新引擎字段。
+  - 读取 SF6 真实 **`gBattle`** RE Engine 结构（`Player.mcPlayer`、`Team.mcTeam`、`Round.RoundNo`、`Setting.GameMode`、`Info.set_info`），坐标自动转换为米制（`cm ÷ 100`）；
+  - 三层角色自动识别：**`gBattle.Player.mPlayerType[0/1].mValue`**（主）→ **`gBattle.Info.set_info[1/2].PlType`**（备）→ `gBattle.Setting.TeamData`（兜底），内置 Capcom 官方全 **30 名角色**内部 ID 映射（跳过未使用的 `23`/`24`，覆盖 Year 1–3：包含 Alex、Ingrid、C. Viper、Sagat、Elena、Mai、Terry、M. Bison 及 SiRN/Dark 变体）；若首帧未读到会自动在后续帧补抓并刷新 `recorder_signal.json`，仍失败时自动导出 `char_detect_debug.json` 供排查；
+  - 读取真实 `vital_max`、`counter_dm_flag`、`cTeam.mWinCount`，回放开始/结束自动写出 `reframework/data/sf6_replay_lab/recorder_signal.json` 触发本地 OBS/FFmpeg 自动录屏，并输出 `reframework/data/sf6_replay_lab/replays/<matchId>.json`；
+  - 菜单界面采用纯英文 ASCII 显示（避免 REFramework 默认字体缺少中文字库导致空白），显示原始角色 ID 与识别来源（如 `Src: mPlayerType`）；更新脚本后可在游戏内按 **`Insert` → `ScriptRunner` → `Reset Scripts`** 热重载。
+- **`mod/sf6_replay_probe.lua`（版本字段探测脚本 Field Probe v4）**
+  - SF6 大版本或平衡补丁更新后，在回放模式按 **`Insert`** → `Script Generated UI` → `SF6Replay - Field Probe`，一键导出 `[Character ID Probe]`（`mPlayerType`、`set_info.PlType`）以及 `GameMode`、`TeamData` 和战斗对象快照至 `reframework/data/sf6_replay_lab/probe_dump.txt`，用于快速核对最新引擎字段。
 
 ### JSON 数据协议规范 (Schema v1.0)
 
@@ -134,6 +134,14 @@ SF6Replay/
 ├── tsconfig.json
 └── vite.config.ts
 ```
+
+---
+
+## 更新日志 (v1.0.3)
+
+- **修复全 30 角色自动识别**：重构角色读取逻辑为 `gBattle.Player.mPlayerType[0/1].mValue`（主）→ `gBattle.Info.set_info[1/2].PlType`（备）→ `Setting.TeamData`（兜底），内置 Capcom 官方 Year 1–3 全 30 角色内部 ID 映射（解决回放模式误回退为隆 vs 肯的问题），支持录制中自动补抓并更新 `recorder_signal.json` 与 `char_detect_debug.json` 诊断输出。
+- **OBS Studio WebSocket 设为默认自动录制后端**：规避 Windows 下 DirectX 12 游戏使用 FFmpeg `gdigrab` 抓屏黑屏的问题；支持实时「检测 OBS」、录制结束自动重命名归档至 `Videos\SF6Replay\<matchId>.mp4`。
+- **Field Probe 升级至 v4**：新增 `[Character ID Probe]` 分段，直接输出 `mPlayerType` 与 `set_info.PlType`。
 
 ---
 

@@ -1,4 +1,4 @@
--- SF6Replay - Offline gBattle Field Probe (v3, REFramework Lua)
+-- SF6Replay - Offline gBattle Field Probe (v4, REFramework Lua)
 -- Safety: OFFLINE REPLAY / TRAINING INSPECTION ONLY.
 -- Install: <SF6>/reframework/autorun/sf6_replay_probe.lua
 -- Usage: Open a Replay in SF6 -> Press Insert -> Script Generated UI -> SF6Replay - Field Probe
@@ -132,7 +132,7 @@ end
 
 local function run_probe()
     local lines = {
-        "=== SF6Replay gBattle Field Probe (v3) ===",
+        "=== SF6Replay gBattle Field Probe (v4) ===",
         "Time: " .. os.date("%Y-%m-%d %H:%M:%S"),
         "Combat Live (both heal_new > 0): " .. tostring(check_gbattle_live()),
         "",
@@ -142,12 +142,60 @@ local function run_probe()
     if not ok_gb or gB == nil then
         table.insert(lines, "ERROR: gBattle type_definition not found!")
     else
-        local sSetting, sRound, sGame, sTeam, sPlayer = nil, nil, nil, nil, nil
+        local sSetting, sRound, sGame, sTeam, sPlayer, sInfo = nil, nil, nil, nil, nil, nil
         pcall(function() sSetting = gB:get_field("Setting"):get_data(nil) end)
         pcall(function() sRound = gB:get_field("Round"):get_data(nil) end)
         pcall(function() sGame = gB:get_field("Game"):get_data(nil) end)
         pcall(function() sTeam = gB:get_field("Team"):get_data(nil) end)
         pcall(function() sPlayer = gB:get_field("Player"):get_data(nil) end)
+        pcall(function() sInfo = gB:get_field("Info"):get_data(nil) end)
+
+        table.insert(lines, "[Character ID Probe]")
+        if sPlayer then
+            local mtypes = safe_field(sPlayer, "mPlayerType")
+            for idx = 0, 1 do
+                local raw, mval = nil, nil
+                if mtypes then
+                    pcall(function() raw = mtypes[idx] end)
+                    if raw == nil then pcall(function() raw = mtypes:get_element(idx) end) end
+                    if raw == nil then
+                        local ok_e, elems = pcall(function() return mtypes:get_elements() end)
+                        if ok_e and type(elems) == "table" then raw = elems[idx + 1] end
+                    end
+                    if raw ~= nil then
+                        mval = safe_field(raw, "mValue")
+                    end
+                end
+                table.insert(lines, string.format(
+                    "  sPlayer.mPlayerType[%d] raw=%s | mValue=%s",
+                    idx, tostring(raw), tostring(mval)
+                ))
+            end
+        else
+            table.insert(lines, "  sPlayer: <nil>")
+        end
+        if sInfo then
+            local set_info = safe_field(sInfo, "set_info")
+            local ok_e, elems = pcall(function() return set_info and set_info:get_elements() or nil end)
+            for idx = 1, 2 do
+                local elem, pl_type = nil, nil
+                if ok_e and type(elems) == "table" then
+                    elem = elems[idx]
+                elseif set_info then
+                    pcall(function() elem = set_info[idx - 1] end)
+                end
+                if elem ~= nil then
+                    pl_type = safe_field(elem, "PlType")
+                end
+                table.insert(lines, string.format(
+                    "  sInfo.set_info[%d].PlType = %s",
+                    idx, tostring(pl_type)
+                ))
+            end
+        else
+            table.insert(lines, "  sInfo: <nil>")
+        end
+        table.insert(lines, "")
 
         if sSetting then
             local gm = safe_field(sSetting, "GameMode")
