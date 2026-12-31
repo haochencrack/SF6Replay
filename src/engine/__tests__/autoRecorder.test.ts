@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildFfmpegCaptureArgs,
   deriveSignalTransition,
+  getObsTargetMp4Path,
 } from '../../../scripts/sf6-auto-recorder.mjs';
 
 describe('sf6-auto-recorder helpers', () => {
@@ -39,5 +40,10 @@ describe('sf6-auto-recorder helpers', () => {
     expect(cpu).toContain('libx264');
     expect(cpu).toContain('desktop');
     expect(cpu).toContain('+faststart');
+  });
+
+  it('builds sanitized OBS target mp4 path matching matchId', () => {
+    const out = getObsTargetMp4Path('C:\\Videos\\SF6Replay', 'sf6-20261231-214100', '.MP4');
+    expect(out).toBe('C:\\Videos\\SF6Replay\\sf6-20261231-214100.mp4');
   });
 });

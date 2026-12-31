@@ -105,7 +105,7 @@ function readObsWsConfig() {
 }
 
 // Minimal zero-dependency OBS WebSocket v5 client (uses Node built-in global WebSocket)
-function sendObsRequest(obsCfg, requestType, requestData = {}) {
+function sendObsRequest(obsCfg, requestType, requestData = {}, timeoutMs = 2500) {
   return new Promise((resolve, reject) => {
     if (!obsCfg || typeof WebSocket === 'undefined') {
       reject(new Error('OBS WebSocket unavailable'));
@@ -127,7 +127,7 @@ function sendObsRequest(obsCfg, requestType, requestData = {}) {
     };
 
     const ws = new WebSocket(`ws://127.0.0.1:${obsCfg.port}`);
-    const timer = setTimeout(() => finish(new Error('OBS WS timeout')), 2500);
+    const timer = setTimeout(() => finish(new Error('OBS WS timeout')), timeoutMs);
     const reqId = `sf6-${Date.now()}`;
 
     ws.addEventListener('error', () => finish(new Error('OBS WS connect failed')));
@@ -187,15 +187,52 @@ function loadSettings() {
       return {
         enabled: parsed.enabled !== false,
         preferredBackend:
-          parsed.preferredBackend === 'obs' || parsed.preferredBackend === 'ffmpeg'
+          parsed.preferredBackend === 'obs' ||
+          parsed.preferredBackend === 'ffmpeg' ||
+          parsed.preferredBackend === 'auto'
             ? parsed.preferredBackend
-            : 'auto',
+            : 'obs',
       };
     }
   } catch {
     // ignore
   }
-  return { enabled: true, preferredBackend: 'auto' };
+  return { enabled: true, preferredBackend: 'obs' };
+}
+
+export function getObsTargetMp4Path(outputDir, matchId, sourceExt = '.mp4') {
+  const safeName = String(matchId || `sf6-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const ext = sourceExt && sourceExt.startsWith('.') ? sourceExt.toLowerCase() : '.mp4';
+  return path.join(outputDir, `${safeName}${ext}`);
+}
+
+async function moveFileWithRetry(srcPath, destPath) {
+  if (!srcPath || !destPath) return srcPath;
+  if (path.resolve(srcPath).toLowerCase() === path.resolve(destPath).toLowerCase()) {
+    return destPath;
+  }
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      if (fs.existsSync(srcPath) && fs.statSync(srcPath).size > 1024) {
+        try {
+          fs.renameSync(srcPath, destPath);
+          return destPath;
+        } catch {
+          fs.copyFileSync(srcPath, destPath);
+          try {
+            fs.unlinkSync(srcPath);
+          } catch {
+            // ignore unlink error if still locked briefly
+          }
+          return destPath;
+        }
+      }
+    } catch {
+      // wait for OBS hybrid_mp4 finalize
+    }
+    await new Promise((r) => setTimeout(r, 600));
+  }
+  return srcPath;
 }
 
 function saveSettings(settings) {
@@ -263,9 +300,30 @@ export function createAutoRecorder({ getSignalPaths, onRecordingComplete }) {
   let activeProc = null;
   let maxTimer = null;
   let obsAvailable = false;
+  let lastObsProbeAt = 0;
   let pollTimer = null;
   let busy = false;
   let lastSignalStamp = '';
+
+  async function refreshObsStatus(force = false, timeoutMs = 450) {
+    const obsCfg = readObsWsConfig();
+    if (!obsCfg) {
+      obsAvailable = false;
+      lastObsProbeAt = Date.now();
+      return false;
+    }
+    if (!force && Date.now() - lastObsProbeAt < 4000) {
+      return obsAvailable;
+    }
+    lastObsProbeAt = Date.now();
+    try {
+      await sendObsRequest(obsCfg, 'GetVersion', {}, timeoutMs);
+      obsAvailable = true;
+    } catch {
+      obsAvailable = false;
+    }
+    return obsAvailable;
+  }
 
   function ensureOutputDir() {
     try {
@@ -398,16 +456,23 @@ export function createAutoRecorder({ getSignalPaths, onRecordingComplete }) {
 
     if (activeBackend === 'obs') {
       const obsCfg = readObsWsConfig();
+      const finishedMatchId = activeMatchId;
       isRecording = false;
       activeBackend = null;
       activeMatchId = null;
       if (obsCfg) {
         try {
-          const resp = await sendObsRequest(obsCfg, 'StopRecord');
-          if (resp?.outputPath) {
-            lastRecordedFile = path.basename(resp.outputPath);
+          const resp = await sendObsRequest(obsCfg, 'StopRecord', {}, 5000);
+          let finalPath = resp?.outputPath || null;
+          if (finalPath && finishedMatchId) {
+            const ext = path.extname(finalPath) || '.mp4';
+            const targetPath = getObsTargetMp4Path(outputDir, finishedMatchId, ext);
+            finalPath = await moveFileWithRetry(finalPath, targetPath);
           }
-          onRecordingComplete?.(resp?.outputPath || null);
+          if (finalPath) {
+            lastRecordedFile = path.basename(finalPath);
+          }
+          onRecordingComplete?.(finalPath);
         } catch (err) {
           lastError = `停止 OBS 录制失败：${err.message}`;
         }
@@ -489,6 +554,7 @@ export function createAutoRecorder({ getSignalPaths, onRecordingComplete }) {
   function start() {
     if (pollTimer) return;
     ensureOutputDir();
+    void refreshObsStatus(true, 1000);
     pollTimer = setInterval(() => {
       void tick();
     }, POLL_INTERVAL_MS);
@@ -550,5 +616,5 @@ export function createAutoRecorder({ getSignalPaths, onRecordingComplete }) {
     };
   }
 
-  return { start, stop, tick, getStatus, updateSettings };
+  return { start, stop, tick, getStatus, updateSettings, refreshObsStatus };
 }

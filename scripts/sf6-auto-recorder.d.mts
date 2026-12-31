@@ -9,3 +9,9 @@ export function buildFfmpegCaptureArgs(
   useNvenc: boolean,
   useDesktopFallback?: boolean
 ): string[];
+
+export function getObsTargetMp4Path(
+  outputDir: string,
+  matchId: string,
+  sourceExt?: string
+): string;

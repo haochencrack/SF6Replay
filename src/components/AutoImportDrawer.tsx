@@ -29,6 +29,7 @@ interface AutoImportDrawerProps {
   onUpdateRecorder?: (patch: {
     enabled?: boolean;
     preferredBackend?: 'auto' | 'obs' | 'ffmpeg';
+    testObs?: boolean;
   }) => void;
 }
 
@@ -94,11 +95,25 @@ export function AutoImportDrawer({
               ? `录制中 · ${rec.activeBackend === 'obs' ? 'OBS' : 'FFmpeg'}`
               : !rec.enabled
               ? '已关闭'
-              : rec.obsWsEnabled && rec.preferredBackend !== 'ffmpeg'
-              ? '就绪 · OBS WebSocket'
+              : rec.obsAvailable && rec.preferredBackend !== 'ffmpeg'
+              ? '就绪 · OBS 已连接'
+              : rec.preferredBackend === 'obs'
+              ? '待机 · 请打开 OBS'
               : rec.ffmpegAvailable
               ? `就绪 · FFmpeg${rec.nvencAvailable ? ' (NVENC)' : ''}`
               : '未检测到录制工具';
+
+            const badgeColor = rec.isRecording
+              ? 'bg-[#C62828]'
+              : !rec.enabled
+              ? 'bg-[#767B8A]'
+              : rec.obsAvailable && rec.preferredBackend !== 'ffmpeg'
+              ? 'bg-[#1D7A52]'
+              : rec.preferredBackend === 'obs'
+              ? 'bg-[#B38222]'
+              : rec.ffmpegAvailable
+              ? 'bg-[#1D7A52]'
+              : 'bg-[#767B8A]';
 
             return (
               <section className="space-y-2.5 border border-[#16181F] bg-[#FCFBF8] p-3.5">
@@ -107,42 +122,44 @@ export function AutoImportDrawer({
                     <span className="text-xs font-black text-[#111318]">
                       回放视频自动联动录制
                     </span>
-                    <span
-                      className={`px-1.5 py-0.5 text-[10px] font-bold text-white ${
-                        rec.isRecording
-                          ? 'bg-[#C62828]'
-                          : rec.enabled && (rec.ffmpegAvailable || rec.obsWsEnabled)
-                          ? 'bg-[#1D7A52]'
-                          : 'bg-[#767B8A]'
-                      }`}
-                    >
+                    <span className={`px-1.5 py-0.5 text-[10px] font-bold text-white ${badgeColor}`}>
                       {backendLabel}
                     </span>
                   </div>
                   {onUpdateRecorder && (
-                    <button
-                      type="button"
-                      onClick={() => onUpdateRecorder({ enabled: !rec.enabled })}
-                      className={`px-2.5 py-1 text-[10px] font-bold ${
-                        rec.enabled
-                          ? 'border border-[#16181F] bg-[#EAE5DA] text-[#111318] hover:bg-[#111318] hover:text-white'
-                          : 'bg-[#1D7A52] text-white hover:bg-[#15603F]'
-                      }`}
-                    >
-                      {rec.enabled ? '停用自动录制' : '开启自动录制'}
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      {rec.preferredBackend !== 'ffmpeg' && (
+                        <button
+                          type="button"
+                          onClick={() => onUpdateRecorder({ testObs: true })}
+                          className="border border-[#162246] bg-[#FCFBF8] px-2 py-1 text-[10px] font-bold text-[#162246] hover:bg-[#162246] hover:text-white"
+                        >
+                          检测 OBS
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onUpdateRecorder({ enabled: !rec.enabled })}
+                        className={`px-2.5 py-1 text-[10px] font-bold ${
+                          rec.enabled
+                            ? 'border border-[#16181F] bg-[#EAE5DA] text-[#111318] hover:bg-[#111318] hover:text-white'
+                            : 'bg-[#1D7A52] text-white hover:bg-[#15603F]'
+                        }`}
+                      >
+                        {rec.enabled ? '停用' : '开启'}
+                      </button>
+                    </div>
                   )}
                 </div>
 
                 <p className="text-[11px] leading-relaxed text-[#4E5361]">
-                  游戏里播放回放（Replay）时自动开始录帧与录视频，播完自动停录并配对入库，无需手动按{' '}
-                  <code className="telemetry-mono bg-[#EAE5DA] px-1">Insert</code> 或录屏热键。
+                  推荐 <strong>OBS WebSocket</strong>（原生支持 DX12 游戏采集，不黑屏）。打开 OBS 并确保场景里有「游戏采集」或「窗口采集 (WGC)」指向 Street Fighter 6，播回放时会自动启停录制并按对局 ID 归档配对。
                 </p>
 
                 {onUpdateRecorder && (
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
                     <span className="font-bold text-[#4E5361]">录制后端：</span>
-                    {(['auto', 'obs', 'ffmpeg'] as const).map((mode) => (
+                    {(['obs', 'auto', 'ffmpeg'] as const).map((mode) => (
                       <button
                         key={mode}
                         type="button"
@@ -153,7 +170,11 @@ export function AutoImportDrawer({
                             : 'border border-[#B5AE9E] bg-[#F4F1EA] text-[#111318] hover:border-[#111318]'
                         }`}
                       >
-                        {mode === 'auto' ? '自动 (OBS优先)' : mode === 'obs' ? 'OBS' : 'FFmpeg'}
+                        {mode === 'obs'
+                          ? 'OBS (推荐 DX12)'
+                          : mode === 'auto'
+                          ? '自动'
+                          : 'FFmpeg'}
                       </button>
                     ))}
                   </div>

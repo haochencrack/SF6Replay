@@ -295,6 +295,7 @@ export default function App() {
   const handleUpdateRecorder = async (patch: {
     enabled?: boolean;
     preferredBackend?: 'auto' | 'obs' | 'ffmpeg';
+    testObs?: boolean;
   }) => {
     const baseUrl = autoSnapshot?.baseUrl ?? getDefaultLocalApiBase();
     try {

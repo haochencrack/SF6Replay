@@ -425,6 +425,9 @@ export async function handleLocalApiRequest(req, res, state, subPath) {
   const route = parsedUrl.pathname;
 
   if (req.method === 'GET' && route === '/status') {
+    if (state.recorder?.refreshObsStatus) {
+      await state.recorder.refreshObsStatus(false, 450);
+    }
     sendJson(res, 200, {
       ok: true,
       detectedPaths: state.detectedPaths,
@@ -440,6 +443,9 @@ export async function handleLocalApiRequest(req, res, state, subPath) {
   if (req.method === 'POST' && route === '/recorder') {
     try {
       const body = await readJsonBody(req);
+      if (body.testObs && state.recorder?.refreshObsStatus) {
+        await state.recorder.refreshObsStatus(true, 1200);
+      }
       const recorder = state.recorder?.updateSettings({
         enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
         preferredBackend: body.preferredBackend,

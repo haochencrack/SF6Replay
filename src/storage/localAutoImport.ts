@@ -95,7 +95,7 @@ export async function fetchLocalAutoDetect(baseUrl: string): Promise<AutoDetectS
 
 export async function updateLocalRecorderSettings(
   baseUrl: string,
-  patch: { enabled?: boolean; preferredBackend?: 'auto' | 'obs' | 'ffmpeg' }
+  patch: { enabled?: boolean; preferredBackend?: 'auto' | 'obs' | 'ffmpeg'; testObs?: boolean }
 ): Promise<RecorderStatus> {
   const res = await fetch(`${baseUrl}/recorder`, {
     method: 'POST',
